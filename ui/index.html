@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rocko CAD Studio</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body data-mode="regular">
+  <div class="workbench-shell">
+    <!-- Top Engineering Toolbar -->
+    <header class="topbar" role="banner">
+      <div class="brand-cluster">
+        <div class="brand-mark" aria-hidden="true">CAD</div>
+        <div class="brand-titles">
+          <h1 id="app-title">Rocko CAD Studio</h1>
+          <div class="brand-meta">
+            <span id="units-badge" class="pill pill-accent">Units: mm</span>
+            <span id="bridge-status-pill" class="pill pill-muted">Local Stdlib Preview</span>
+            <span id="active-part-badge" class="pill pill-mono">part: preview</span>
+            <span id="part-revision-badge" class="pill pill-mono">rev #1</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="part-toolbar" role="region" aria-label="Part Switcher and Template Creator">
+        <div class="control-inline">
+          <label class="sr-only" for="part-select">Saved CAD Parts</label>
+          <select id="part-select" class="input-select" title="Select saved CAD part"></select>
+          <button id="btn-part-list" type="button" class="btn btn-ghost" title="List saved parts and templates">Refresh Parts</button>
+          <button id="btn-part-reload" type="button" class="btn btn-ghost" title="Reload active part">Reload</button>
+        </div>
+
+        <div class="divider-v" aria-hidden="true"></div>
+
+        <form id="create-part-form" class="control-inline">
+          <label class="sr-only" for="template-select">Starter Template</label>
+          <select id="template-select" class="input-select" title="Starter parametric template">
+            <option value="enclosure">Enclosure (mm)</option>
+            <option value="l_bracket">L-Bracket (mm)</option>
+            <option value="mounting_plate">Mounting Plate (mm)</option>
+            <option value="spacer_ring">Spacer Ring (mm)</option>
+          </select>
+          <label class="sr-only" for="new-part-name">New Part Name</label>
+          <input
+            id="new-part-name"
+            type="text"
+            class="input-text"
+            maxlength="80"
+            placeholder="New part name..."
+            value="Sensor Enclosure"
+          >
+          <button id="btn-part-create" type="submit" class="btn btn-primary">+ Create Part</button>
+        </form>
+
+        <div class="divider-v" aria-hidden="true"></div>
+
+        <div class="control-inline">
+          <button id="btn-mesh-evaluate" type="button" class="btn btn-secondary" title="Compute deterministic triangle mesh">Evaluate Mesh</button>
+          <button id="btn-preflight" type="button" class="btn btn-ghost" title="Run part validity and backend preflight">Preflight</button>
+        </div>
+      </div>
+    </header>
+
+    <div id="global-banner" class="banner hidden" role="status" aria-live="polite"></div>
+
+    <!-- Main 3-Column Parametric CAD Workbench -->
+    <main class="workbench-grid">
+      <!-- Left Column: Parametric Millimeter Sliders + Feature Tree -->
+      <aside class="panel-column panel-left" aria-label="Parametric Controls and Feature Tree">
+        <section class="card" aria-labelledby="heading-params">
+          <div class="card-header">
+            <div>
+              <h2 id="heading-params">Parametric Variables (mm)</h2>
+              <p id="param-template-label" class="card-subtitle">Template: enclosure</p>
+            </div>
+            <div class="header-actions">
+              <button id="btn-param-reset" type="button" class="btn btn-xs btn-ghost">Reset</button>
+              <button id="btn-param-apply" type="button" class="btn btn-xs btn-primary">Apply Params</button>
+            </div>
+          </div>
+          <div id="param-conflict-banner" class="inline-alert hidden" role="alert"></div>
+          <div id="param-sliders-list" class="sliders-stack"></div>
+        </section>
+
+        <section class="card card-grow" aria-labelledby="heading-features">
+          <div class="card-header">
+            <div>
+              <h2 id="heading-features">Feature Tree</h2>
+              <p class="card-subtitle">CSG Primitives &amp; Boolean Ops</p>
+            </div>
+            <span id="feature-count-badge" class="pill pill-mono">2 nodes</span>
+          </div>
+
+          <div id="feature-tree-list" class="feature-list" role="list"></div>
+
+          <div class="feature-builder">
+            <select id="feature-add-type" class="input-select input-sm" aria-label="Feature primitive">
+              <option value="Box">Box</option>
+              <option value="Cylinder">Cylinder</option>
+              <option value="Enclosure">Enclosure</option>
+              <option value="Bracket">Bracket</option>
+              <option value="Gear/Mount">Gear/Mount</option>
+            </select>
+            <select id="feature-add-op" class="input-select input-sm" aria-label="Boolean operation">
+              <option value="Boolean Union">Boolean Union</option>
+              <option value="Boolean Cut">Boolean Cut</option>
+            </select>
+            <button id="btn-feature-add" type="button" class="btn btn-xs btn-secondary">+ Add Feature</button>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Center Column: 3D Canvas Viewport + Built-in CadQuery Script Editor -->
+      <section class="center-stage" aria-label="3D Viewport and CadQuery Editor">
+        <div class="viewport-card">
+          <div class="viewport-toolbar" role="toolbar" aria-label="3D Viewport Controls">
+            <div id="render-mode-group" class="seg-group" role="group" aria-label="Render Shading Mode">
+              <button type="button" class="seg-btn active" data-render-mode="shaded_edges">Shaded + Edges</button>
+              <button type="button" class="seg-btn" data-render-mode="shaded">Shaded</button>
+              <button type="button" class="seg-btn" data-render-mode="wireframe">Wireframe</button>
+              <button type="button" class="seg-btn" data-render-mode="xray">X-Ray</button>
+            </div>
+
+            <div id="projection-group" class="seg-group" role="group" aria-label="Camera Projection">
+              <button type="button" class="seg-btn active" data-projection="perspective">Perspective</button>
+              <button type="button" class="seg-btn" data-projection="orthographic">Orthographic</button>
+            </div>
+
+            <div id="view-preset-group" class="seg-group" role="group" aria-label="Standard CAD Views">
+              <button type="button" class="seg-btn" data-view-preset="iso">Iso</button>
+              <button type="button" class="seg-btn" data-view-preset="top">Top</button>
+              <button type="button" class="seg-btn" data-view-preset="front">Front</button>
+              <button type="button" class="seg-btn" data-view-preset="right">Right</button>
+              <button id="btn-fit-view" type="button" class="seg-btn">Fit</button>
+            </div>
+
+            <div class="seg-group" role="group" aria-label="Viewport Overlays">
+              <button id="btn-toggle-grid" type="button" class="seg-btn active" aria-pressed="true">Grid (mm)</button>
+              <button id="btn-toggle-dims" type="button" class="seg-btn active" aria-pressed="true">Dims</button>
+              <button id="btn-toggle-bed" type="button" class="seg-btn" aria-pressed="false">Bed 220x220x250</button>
+            </div>
+          </div>
+
+          <div class="canvas-wrap">
+            <canvas
+              id="cad-viewport-canvas"
+              tabindex="0"
+              aria-label="Interactive 3D CAD Part Viewport. Drag to orbit, Shift+Drag or Right-Drag to pan, Scroll to zoom."
+            ></canvas>
+          </div>
+
+          <div class="viewport-hud" aria-label="Mesh Geometry Telemetry">
+            <span class="hud-item">Vertices: <strong id="hud-vertices">0</strong></span>
+            <span class="hud-item">Triangles: <strong id="hud-faces">0</strong></span>
+            <span class="hud-item">BBox: <strong id="hud-bbox">0 x 0 x 0 mm</strong></span>
+            <span class="hud-item">Volume: <strong id="hud-volume">0.00 cm3</strong></span>
+            <span class="hud-item">Manifold: <strong id="hud-watertight">Watertight</strong></span>
+            <span class="hud-item">Kernel: <strong id="hud-backend">stdlib</strong></span>
+          </div>
+        </div>
+
+        <!-- Built-in CadQuery Script Editor -->
+        <section class="editor-card" aria-labelledby="heading-editor">
+          <div class="editor-header">
+            <div class="editor-title-cluster">
+              <h2 id="heading-editor">CadQuery Python Script</h2>
+              <span id="script-sha-badge" class="pill pill-mono" title="Optimistic lock expected_sha256">sha256: --------</span>
+              <span id="script-dirty-badge" class="pill pill-ok">Synced</span>
+              <span id="script-size-badge" class="pill pill-muted">0 B</span>
+            </div>
+
+            <div class="editor-actions">
+              <label class="sr-only" for="script-snippet-select">Insert CadQuery Operation</label>
+              <select id="script-snippet-select" class="input-select input-sm">
+                <option value="fillet">.edges("|Z").fillet(2.0)</option>
+                <option value="hole">.faces("&gt;Z").workplane().hole(4.0)</option>
+                <option value="shell">.faces("&gt;Z").shell(-2.0)</option>
+                <option value="cbore">.faces("&gt;Z").workplane().cboreHole(3.2, 6.0, 2.0)</option>
+                <option value="cut_slot">.faces("&gt;Z").workplane().slot2D(18.0, 4.0).cutThruAll()</option>
+              </select>
+              <button id="btn-script-insert" type="button" class="btn btn-xs btn-ghost">+ Snippet</button>
+              <button id="btn-script-sync" type="button" class="btn btn-xs btn-ghost" title="Regenerate CadQuery script from active parameters">Sync from Params</button>
+              <button id="btn-script-revert" type="button" class="btn btn-xs btn-ghost">Revert</button>
+              <button id="btn-script-save" type="button" class="btn btn-xs btn-primary">Validate &amp; Save Script</button>
+            </div>
+          </div>
+
+          <div id="script-status-banner" class="inline-alert hidden" role="alert"></div>
+
+          <textarea
+            id="cadquery-editor"
+            class="code-editor"
+            spellcheck="false"
+            autocapitalize="off"
+            autocomplete="off"
+            aria-label="CadQuery Python Script Editor"
+          ></textarea>
+          <div class="editor-footer">
+            <span>AST-checked sandbox: blocks os/subprocess/network &amp; disallowed path writes.</span>
+            <span>Optimistic concurrency: <code>expected_sha256</code></span>
+          </div>
+        </section>
+      </section>
+
+      <!-- Right Column: 3D Printability Inspector + Export STL/OBJ/STEP + Optional Runtime Status -->
+      <aside class="panel-column panel-right" aria-label="Printability, Export, and Runtime Readiness">
+        <!-- 3D Printability & Tolerance Inspector -->
+        <section class="card" aria-labelledby="heading-printability">
+          <div class="card-header">
+            <div>
+              <h2 id="heading-printability">3D Printability &amp; Tolerance</h2>
+              <p id="print-bed-label" class="card-subtitle">Reference Bed: 220 x 220 x 250 mm</p>
+            </div>
+            <div class="header-actions">
+              <span id="print-status-badge" class="pill pill-ok">Printable</span>
+              <button id="btn-printability-check" type="button" class="btn btn-xs btn-secondary">Check</button>
+            </div>
+          </div>
+
+          <div class="metrics-grid">
+            <div class="metric-tile">
+              <span class="metric-label">Bounding Box</span>
+              <strong id="print-bbox-val" class="metric-val">80.0 x 55.0 x 30.0 mm</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Min Wall / Nozzle</span>
+              <strong id="print-wall-val" class="metric-val">2.40 mm (&gt;= 1.2 mm)</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Watertightness</span>
+              <strong id="print-watertight-val" class="metric-val">Watertight Manifold</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Overhang Risk</span>
+              <strong id="print-overhang-val" class="metric-val">Low</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Solid Volume</span>
+              <strong id="print-volume-val" class="metric-val">0.00 cm3</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Est. PLA Filament</span>
+              <strong id="print-filament-val" class="metric-val">0.0 g (~$0.00)</strong>
+            </div>
+          </div>
+
+          <div class="bed-utilization">
+            <div class="bed-meter-row">
+              <span id="label-bed-x">Bed X: 80 / 220 mm</span>
+              <progress id="meter-bed-x" class="bed-progress" max="100" value="36"></progress>
+            </div>
+            <div class="bed-meter-row">
+              <span id="label-bed-y">Bed Y: 55 / 220 mm</span>
+              <progress id="meter-bed-y" class="bed-progress" max="100" value="25"></progress>
+            </div>
+            <div class="bed-meter-row">
+              <span id="label-bed-z">Bed Z: 30 / 250 mm</span>
+              <progress id="meter-bed-z" class="bed-progress" max="100" value="12"></progress>
+            </div>
+          </div>
+
+          <ul id="print-checks-list" class="check-list"></ul>
+        </section>
+
+        <!-- Export STL / OBJ / STEP-Plan -->
+        <section class="card" aria-labelledby="heading-export">
+          <div class="card-header">
+            <div>
+              <h2 id="heading-export">Export STL / OBJ / STEP</h2>
+              <p class="card-subtitle">Verified SHA-256 Mesh Receipt</p>
+            </div>
+          </div>
+
+          <div class="export-controls">
+            <div class="field-row">
+              <label for="export-format">Format</label>
+              <select id="export-format" class="input-select input-sm">
+                <option value="stl">Binary STL (.stl)</option>
+                <option value="stl_ascii">ASCII STL (.stl)</option>
+                <option value="obj">Wavefront OBJ (.obj)</option>
+                <option value="step">STEP Export Plan (.step)</option>
+              </select>
+            </div>
+            <div class="field-row">
+              <label for="export-output-dir">Output Dir</label>
+              <input
+                id="export-output-dir"
+                type="text"
+                class="input-text input-sm"
+                value="exports"
+                placeholder="exports"
+              >
+            </div>
+            <div class="button-row">
+              <button id="btn-export-mesh" type="button" class="btn btn-sm btn-primary">Export Mesh / Plan</button>
+              <button id="btn-download-local" type="button" class="btn btn-sm btn-ghost" title="Save local mesh preview file">Save Local File</button>
+            </div>
+          </div>
+
+          <div id="export-receipt-box" class="receipt-box">
+            <span class="muted-note">No export receipt yet. Choose STL, OBJ, or STEP-plan and export.</span>
+          </div>
+        </section>
+
+        <!-- Optional Runtime Status Card (Zero Auto-Downloads) -->
+        <section class="card" aria-labelledby="heading-runtime">
+          <div class="card-header">
+            <div>
+              <h2 id="heading-runtime">Optional CAD Runtimes</h2>
+              <p class="card-subtitle">Read-only probe · zero auto-downloads</p>
+            </div>
+            <button id="btn-runtime-status" type="button" class="btn btn-xs btn-ghost">Probe</button>
+          </div>
+
+          <div class="runtime-meta-row">
+            <span>App: <strong id="runtime-version-val">v0.1.0</strong></span>
+            <span>DB: <strong id="runtime-db-val">cad_studio.sqlite3</strong></span>
+            <span>Units: <strong id="runtime-units-val">mm</strong></span>
+          </div>
+
+          <div id="runtime-backends-list" class="backends-grid"></div>
+        </section>
+
+        <!-- Co-Drive Activity Log -->
+        <section class="card card-log" aria-labelledby="heading-activity">
+          <div class="card-header">
+            <h2 id="heading-activity">Co-Drive Activity</h2>
+            <button id="btn-clear-log" type="button" class="btn btn-xs btn-ghost">Clear</button>
+          </div>
+          <ul id="activity-log-list" class="activity-list"></ul>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

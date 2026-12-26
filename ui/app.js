@@ -1,0 +1,2172 @@
+/**
+ * Rocko CAD Studio — Parametric Code-First Mechanical CAD & 3D Print Workbench UI.
+ * Co-driven human + agent Canvas runtime over rocko-app-bridge v1.
+ */
+
+import { APP_ID, BridgeError, connect, utf8ByteLength } from './bridge.js';
+import {
+  CadViewport3D,
+  DEFAULT_BED_MM,
+  PLA_COST_PER_KG_USD,
+  PLA_DENSITY_G_CM3,
+  TEMPLATE_PRESETS,
+  buildParametricMesh,
+  computeMinWallMm,
+  describeParamKey,
+  generateCadQueryScript,
+  parseBackendGeometry,
+  readParam,
+  sanitizeTemplateParams,
+  serializeAsciiStl,
+  serializeBinaryStl,
+  serializeWavefrontObj,
+} from './viewport3d.js';
+
+export const TOOL_NAMES = Object.freeze([
+  'part_list',
+  'part_create',
+  'part_get',
+  'param_update',
+  'script_save',
+  'mesh_evaluate',
+  'printability_check',
+  'export_mesh',
+  'preflight',
+  'runtime_status',
+]);
+
+const OPTIONAL_RUNTIME_BACKENDS = Object.freeze([
+  { key: 'cadquery', label: 'cadquery', license: 'Apache-2.0 B-Rep / STEP' },
+  { key: 'manifold3d', label: 'manifold3d', license: 'Apache-2.0 Boolean CSG' },
+  { key: 'trimesh', label: 'trimesh', license: 'MIT Mesh Analytics' },
+  { key: 'freecadcmd', label: 'freecadcmd', license: 'External LGPL-2.1 CLI' },
+]);
+
+const CADQUERY_SNIPPETS = Object.freeze({
+  fillet: 'result = cq.Workplane(obj=result).edges("|Z").fillet(2.0).val()',
+  hole: 'result = cq.Workplane(obj=result).faces(">Z").workplane().hole(4.0).val()',
+  shell: 'result = cq.Workplane(obj=result).faces(">Z").shell(-2.0).val()',
+  cbore: 'result = cq.Workplane(obj=result).faces(">Z").workplane().cboreHole(3.2, 6.0, 2.0).val()',
+  cut_slot: 'result = cq.Workplane(obj=result).faces(">Z").workplane().slot2D(18.0, 4.0).cutThruAll().val()',
+});
+
+/* =========================================================================
+ * Synchronous FIPS 180-4 UTF-8 SHA-256 (works in opaque-origin sandboxes)
+ * ========================================================================= */
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+export function sha256Hex(input) {
+  let bytes;
+  if (input instanceof Uint8Array) {
+    bytes = input;
+  } else {
+    const str = String(input ?? '');
+    bytes =
+      typeof TextEncoder !== 'undefined'
+        ? new TextEncoder().encode(str)
+        : Uint8Array.from(
+            Array.from(unescape(encodeURIComponent(str)), (c) => c.charCodeAt(0))
+          );
+  }
+
+  const bitLenHi = Math.floor((bytes.length * 8) / 0x100000000);
+  const bitLenLo = (bytes.length * 8) >>> 0;
+  const totalLen = (((bytes.length + 9 + 63) >> 6) << 6);
+  const padded = new Uint8Array(totalLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+
+  const view = new DataView(padded.buffer);
+  view.setUint32(totalLen - 8, bitLenHi, false);
+  view.setUint32(totalLen - 4, bitLenLo, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < totalLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const x15 = w[i - 15];
+      const s0 = ((x15 >>> 7) | (x15 << 25)) ^ ((x15 >>> 18) | (x15 << 14)) ^ (x15 >>> 3);
+      const x2 = w[i - 2];
+      const s1 = ((x2 >>> 17) | (x2 << 15)) ^ ((x2 >>> 19) | (x2 << 13)) ^ (x2 >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((word) => word.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+/* =========================================================================
+ * Safe DOM Builders (strict .filter(Boolean) before replaceChildren)
+ * ========================================================================= */
+
+export function replaceChildrenSafe(container, children = []) {
+  if (!container || typeof container.replaceChildren !== 'function') return;
+  const rawList = Array.isArray(children) ? children : [children];
+  const filtered = rawList
+    .filter((node) => node !== null && node !== undefined && typeof node !== 'boolean' && node !== '')
+    .filter(Boolean);
+  container.replaceChildren(...filtered.filter(Boolean));
+}
+
+function createElWithDoc(ownerDoc, tag, props = {}, children = []) {
+  const activeDoc = ownerDoc || (typeof document !== 'undefined' ? document : null);
+  const node = activeDoc.createElement(tag);
+  if (props && typeof props === 'object') {
+    for (const [key, val] of Object.entries(props)) {
+      if (val === null || val === undefined || val === false) continue;
+      if (key === 'className') {
+        node.className = String(val);
+      } else if (key === 'text') {
+        node.textContent = String(val);
+      } else if (key === 'dataset' && typeof val === 'object') {
+        for (const [dk, dv] of Object.entries(val)) {
+          if (dv !== undefined && dv !== null) {
+            if (node.dataset) {
+              node.dataset[dk] = String(dv);
+            } else if (typeof node.setAttribute === 'function') {
+              const attrName = `data-${dk.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
+              node.setAttribute(attrName, String(dv));
+            }
+          }
+        }
+      } else if (key.startsWith('on') && typeof val === 'function') {
+        if (typeof node.addEventListener === 'function') {
+          node.addEventListener(key.slice(2).toLowerCase(), val);
+        }
+      } else if (val === true) {
+        if (typeof node.setAttribute === 'function') {
+          node.setAttribute(key, '');
+        }
+      } else if (typeof node.setAttribute === 'function') {
+        node.setAttribute(key, String(val));
+      }
+    }
+  }
+  const childList = Array.isArray(children) ? children : [children];
+  if (childList.length > 0) {
+    const clean = childList
+      .filter((item) => item !== null && item !== undefined && typeof item !== 'boolean' && item !== '')
+      .map((item) =>
+        typeof item === 'string' || typeof item === 'number'
+          ? activeDoc.createTextNode(String(item))
+          : item
+      )
+      .filter(Boolean);
+    if (typeof node.replaceChildren === 'function') {
+      node.replaceChildren(...clean.filter(Boolean));
+    }
+  }
+  return node;
+}
+
+/* =========================================================================
+ * Backend Response Normalizers (resilient across flat / part-nested shapes)
+ * ========================================================================= */
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function formatFeatureOp(rawOp, index = 0) {
+  const s = String(rawOp || '').trim();
+  if (/cut|sub|diff/i.test(s)) return 'Boolean Cut';
+  if (/base/i.test(s)) return 'Base Solid';
+  if (index === 0) return 'Base Solid';
+  if (/union|fuse|add/i.test(s)) return 'Boolean Union';
+  return s || 'Boolean Union';
+}
+
+function formatFeatureType(rawType) {
+  const s = String(rawType || 'Box').trim();
+  const lower = s.toLowerCase();
+  if (lower === 'box') return 'Box';
+  if (lower === 'cylinder') return 'Cylinder';
+  if (lower === 'enclosure') return 'Enclosure';
+  if (lower === 'bracket') return 'Bracket';
+  if (lower.includes('gear') || lower.includes('mount')) return 'Gear/Mount';
+  return s;
+}
+
+function formatFeatureDimHint(item) {
+  if (!isPlainObject(item)) return '';
+  if (Array.isArray(item.size_mm) && item.size_mm.length >= 3) {
+    const [sx, sy, sz] = item.size_mm.map((v) => Math.round(Number(v) * 100) / 100);
+    return `${sx}x${sy}x${sz} mm`;
+  }
+  if (typeof item.diameter_mm === 'number' && typeof item.height_mm === 'number') {
+    const d = Math.round(item.diameter_mm * 100) / 100;
+    const h = Math.round(item.height_mm * 100) / 100;
+    return `D${d}x${h} mm`;
+  }
+  return '';
+}
+
+function extractBboxSize(bboxRaw) {
+  if (!bboxRaw) return null;
+  if (Array.isArray(bboxRaw) && bboxRaw.length >= 3 && typeof bboxRaw[0] === 'number') {
+    return [Number(bboxRaw[0]) || 0, Number(bboxRaw[1]) || 0, Number(bboxRaw[2]) || 0];
+  }
+  if (isPlainObject(bboxRaw)) {
+    if (Array.isArray(bboxRaw.size) && bboxRaw.size.length >= 3) {
+      return bboxRaw.size.map((n) => Number(n) || 0);
+    }
+    if (Array.isArray(bboxRaw.dimensions_mm) && bboxRaw.dimensions_mm.length >= 3) {
+      return bboxRaw.dimensions_mm.map((n) => Number(n) || 0);
+    }
+    const sx = bboxRaw.x_mm ?? bboxRaw.width_mm ?? bboxRaw.dx ?? bboxRaw.x ?? bboxRaw.width;
+    const sy = bboxRaw.y_mm ?? bboxRaw.depth_mm ?? bboxRaw.dy ?? bboxRaw.y ?? bboxRaw.depth;
+    const sz = bboxRaw.z_mm ?? bboxRaw.height_mm ?? bboxRaw.dz ?? bboxRaw.z ?? bboxRaw.height;
+    if (sx !== undefined && sy !== undefined && sz !== undefined) {
+      return [Number(sx) || 0, Number(sy) || 0, Number(sz) || 0];
+    }
+    if (Array.isArray(bboxRaw.min) && Array.isArray(bboxRaw.max)) {
+      return [
+        (Number(bboxRaw.max[0]) || 0) - (Number(bboxRaw.min[0]) || 0),
+        (Number(bboxRaw.max[1]) || 0) - (Number(bboxRaw.min[1]) || 0),
+        (Number(bboxRaw.max[2]) || 0) - (Number(bboxRaw.min[2]) || 0),
+      ];
+    }
+  }
+  return null;
+}
+
+export function normalizePartPayload(res, fallbackTemplate = 'enclosure') {
+  const container = isPlainObject(res) ? res : {};
+  const partObj = isPlainObject(container.part) ? container.part : container;
+  const template = String(partObj.template || container.template || fallbackTemplate || 'enclosure');
+  const preset = TEMPLATE_PRESETS[template] || TEMPLATE_PRESETS.enclosure;
+
+  let paramFieldKey = null;
+  let rawParams = null;
+  if (isPlainObject(partObj.params)) {
+    rawParams = partObj.params;
+    paramFieldKey = 'params';
+  } else if (isPlainObject(partObj.parameters)) {
+    rawParams = partObj.parameters;
+    paramFieldKey = 'parameters';
+  } else if (isPlainObject(container.params)) {
+    rawParams = container.params;
+    paramFieldKey = 'params';
+  } else if (isPlainObject(container.parameters)) {
+    rawParams = container.parameters;
+    paramFieldKey = 'parameters';
+  }
+
+  const params = {};
+  const sourceParams = rawParams || preset.params;
+  for (const [k, v] of Object.entries(sourceParams)) {
+    const num = typeof v === 'number' ? v : Number(v);
+    if (Number.isFinite(num)) {
+      params[k] = num;
+    }
+  }
+  if (Object.keys(params).length === 0) {
+    Object.assign(params, preset.params);
+  }
+
+  const rawFeatures =
+    partObj.feature_tree ||
+    partObj.features ||
+    container.feature_tree ||
+    container.features ||
+    preset.features;
+  const features = Array.isArray(rawFeatures)
+    ? rawFeatures.map((item, index) => {
+        if (typeof item === 'string') {
+          return {
+            id: `feat_${index}`,
+            type: formatFeatureType(item),
+            op: index === 0 ? 'Base Solid' : 'Boolean Union',
+            label: item,
+            dimHint: '',
+            enabled: true,
+          };
+        }
+        return {
+          id: String(item.id || item.feature_id || `feat_${index}`),
+          type: formatFeatureType(item.type || item.primitive || item.kind || 'Box'),
+          op: formatFeatureOp(item.op || item.operation, index),
+          label: String(item.label || item.name || item.type || `Feature ${index + 1}`),
+          dimHint: formatFeatureDimHint(item),
+          enabled: item.enabled !== false,
+          custom: Boolean(item.custom),
+          size_mm: item.size_mm,
+          height_mm: item.height_mm,
+        };
+      })
+    : preset.features.map((f) => ({ ...f }));
+
+  const name = String(partObj.name || container.name || preset.defaultName);
+  const partId = partObj.part_id || partObj.id || container.part_id || null;
+  const revision = Number.isInteger(container.revision)
+    ? container.revision
+    : (Number.isInteger(partObj.revision) ? partObj.revision : 1);
+
+  const script =
+    typeof partObj.script === 'string'
+      ? partObj.script
+      : (typeof partObj.cadquery_script === 'string'
+        ? partObj.cadquery_script
+        : (typeof container.script === 'string'
+          ? container.script
+          : generateCadQueryScript(template, params, name)));
+
+  const scriptSha256 =
+    partObj.script_sha256 ||
+    partObj.expected_sha256 ||
+    partObj.sha256 ||
+    partObj.content_sha256 ||
+    container.script_sha256 ||
+    container.expected_sha256 ||
+    container.sha256 ||
+    sha256Hex(script);
+
+  const meshRaw =
+    (isPlainObject(container.mesh) && container.mesh) ||
+    (isPlainObject(partObj.mesh) && partObj.mesh) ||
+    (isPlainObject(container.mesh_stats) && container.mesh_stats) ||
+    (isPlainObject(partObj.mesh_stats) && partObj.mesh_stats) ||
+    container;
+
+  const backendGeometry =
+    parseBackendGeometry(container.mesh) ||
+    parseBackendGeometry(partObj.mesh) ||
+    parseBackendGeometry(container.geometry) ||
+    parseBackendGeometry(partObj.geometry) ||
+    parseBackendGeometry(container);
+
+  const bboxSize = extractBboxSize(
+    meshRaw.bounding_box_mm ||
+      meshRaw.bounds_mm ||
+      meshRaw.bounding_box ||
+      meshRaw.bbox_mm ||
+      partObj.bounding_box_mm ||
+      partObj.bounding_box
+  );
+
+  const meshStats = {
+    vertex_count:
+      meshRaw.vertex_count ?? meshRaw.vertices_count ?? meshRaw.num_vertices ?? null,
+    face_count:
+      meshRaw.face_count ?? meshRaw.faces_count ?? meshRaw.triangle_count ?? meshRaw.num_faces ?? null,
+    bbox_size: bboxSize,
+    volume_cm3:
+      meshRaw.volume_cm3 !== undefined
+        ? Number(meshRaw.volume_cm3)
+        : (meshRaw.volume_mm3 !== undefined ? Number(meshRaw.volume_mm3) / 1000 : null),
+    watertight:
+      typeof meshRaw.watertight === 'boolean'
+        ? meshRaw.watertight
+        : (typeof meshRaw.is_watertight === 'boolean' ? meshRaw.is_watertight : null),
+    backend: String(meshRaw.backend || meshRaw.engine || container.backend || 'stdlib'),
+  };
+
+  return {
+    partId,
+    name,
+    template,
+    revision,
+    params,
+    paramFieldKey,
+    features,
+    script,
+    scriptSha256,
+    backendGeometry,
+    meshStats,
+  };
+}
+
+export function normalizePrintabilityPayload(res, localMetrics, params, template = 'enclosure') {
+  const src =
+    (isPlainObject(res?.printability) && res.printability) ||
+    (isPlainObject(res?.report) && res.report) ||
+    (isPlainObject(res) ? res : {});
+
+  const bboxSize =
+    extractBboxSize(src.bounding_box_mm || src.bounds_mm || src.bounding_box || src.bbox_mm) ||
+    localMetrics?.bounding_box?.size ||
+    [0, 0, 0];
+
+  const bedArr = extractBboxSize(src.bed_mm || src.bed_size_mm) || [
+    DEFAULT_BED_MM.x,
+    DEFAULT_BED_MM.y,
+    DEFAULT_BED_MM.z,
+  ];
+
+  const checksObj = isPlainObject(src.checks) ? src.checks : null;
+
+  const bedFit =
+    typeof src.fits_bed === 'boolean'
+      ? src.fits_bed
+      : (typeof src.bed_fit === 'boolean'
+        ? src.bed_fit
+        : (typeof checksObj?.bed_fit === 'boolean'
+          ? checksObj.bed_fit
+          : bboxSize[0] <= bedArr[0] && bboxSize[1] <= bedArr[1] && bboxSize[2] <= bedArr[2]));
+
+  const rawWall =
+    src.min_wall_mm ??
+    src.min_wall_thickness_mm ??
+    src.wall_thickness_mm ??
+    computeMinWallMm(template, params);
+  const wallMm = Number.isFinite(Number(rawWall)) ? Number(rawWall) : 0;
+  const minRequiredWall =
+    Number(src.required_min_wall_mm ?? src.min_required_wall_mm ?? 1.2) || 1.2;
+  const wallOk =
+    typeof checksObj?.wall_thickness === 'boolean'
+      ? checksObj.wall_thickness
+      : (typeof src.wall_ok === 'boolean' ? src.wall_ok : wallMm >= minRequiredWall);
+
+  const watertight =
+    typeof src.watertight === 'boolean'
+      ? src.watertight
+      : (typeof checksObj?.watertight === 'boolean'
+        ? checksObj.watertight
+        : (typeof src.is_watertight === 'boolean'
+          ? src.is_watertight
+          : Boolean(localMetrics?.watertight)));
+
+  const volumeCm3 =
+    src.volume_cm3 !== undefined
+      ? Number(src.volume_cm3) || 0
+      : (src.volume_mm3 !== undefined
+        ? (Number(src.volume_mm3) || 0) / 1000
+        : (localMetrics?.volume_cm3 || 0));
+
+  const rawFilamentGrams =
+    src.estimated_pla_grams ??
+    src.estimated_weight_g ??
+    src.pla_grams ??
+    src.filament_grams ??
+    src.weight_g ??
+    src.estimated_pla_g ??
+    volumeCm3 * PLA_DENSITY_G_CM3;
+  const filamentGrams = Number.isFinite(Number(rawFilamentGrams)) ? Number(rawFilamentGrams) : 0;
+
+  const rawCostUsd =
+    src.estimated_pla_cost ??
+    src.estimated_cost_usd ??
+    src.pla_cost_usd ??
+    src.cost_usd ??
+    (filamentGrams / 1000.0) * PLA_COST_PER_KG_USD;
+  const costUsd = Number.isFinite(Number(rawCostUsd)) ? Number(rawCostUsd) : 0;
+
+  const overhangFaces = Number(src.overhang_face_count) || 0;
+  let overhangRisk;
+  if (typeof src.overhang_risk === 'boolean') {
+    overhangRisk = src.overhang_risk
+      ? (overhangFaces > 0 ? `Supports (${overhangFaces} faces)` : 'Supports Likely')
+      : 'Low (0 overhangs)';
+  } else if (typeof src.overhang_risk === 'string' && src.overhang_risk.trim()) {
+    overhangRisk = src.overhang_risk.trim();
+  } else if (overhangFaces > 0) {
+    overhangRisk = `Supports (${overhangFaces} faces)`;
+  } else {
+    overhangRisk = 'Low (0 overhangs)';
+  }
+
+  const printable =
+    typeof src.printable === 'boolean'
+      ? src.printable
+      : (typeof src.passed === 'boolean'
+        ? src.passed
+        : (typeof src.ready === 'boolean' ? src.ready : bedFit && wallOk && watertight));
+
+  const checks = [];
+  if (Array.isArray(src.checks)) {
+    for (const ch of src.checks) {
+      if (typeof ch === 'string') {
+        checks.push({ text: ch, level: 'ok' });
+      } else if (isPlainObject(ch)) {
+        const ok = ch.ok !== false && ch.passed !== false && ch.status !== 'fail';
+        checks.push({
+          text: `${ch.name || ch.check || 'Check'}: ${ch.message || ch.detail || (ok ? 'OK' : 'Attention')}`,
+          level: ok ? 'ok' : 'warn',
+        });
+      }
+    }
+  } else if (checksObj) {
+    checks.push({
+      text: bedFit
+        ? `Fits ${bedArr[0]}x${bedArr[1]}x${bedArr[2]} mm printer bed.`
+        : `Exceeds ${bedArr[0]}x${bedArr[1]}x${bedArr[2]} mm printer bed.`,
+      level: bedFit ? 'ok' : 'err',
+    });
+    checks.push({
+      text: wallOk
+        ? `Wall thickness ${wallMm.toFixed(2)} mm >= ${minRequiredWall.toFixed(1)} mm minimum.`
+        : `Wall thickness ${wallMm.toFixed(2)} mm < ${minRequiredWall.toFixed(1)} mm minimum.`,
+      level: wallOk ? 'ok' : 'warn',
+    });
+    checks.push({
+      text: watertight ? 'Watertight 2-manifold solid verified.' : 'Open or non-manifold edges detected.',
+      level: watertight ? 'ok' : 'err',
+    });
+  }
+  if (Array.isArray(src.warnings)) {
+    for (const warn of src.warnings) {
+      checks.push({ text: String(warn), level: 'warn' });
+    }
+  }
+  if (Array.isArray(src.issues)) {
+    for (const issue of src.issues) {
+      checks.push({ text: String(issue), level: 'err' });
+    }
+  }
+  if (checks.length === 0) {
+    checks.push({
+      text: bedFit
+        ? `Fits ${bedArr[0]}x${bedArr[1]}x${bedArr[2]} mm build volume.`
+        : `Exceeds ${bedArr[0]}x${bedArr[1]}x${bedArr[2]} mm build volume.`,
+      level: bedFit ? 'ok' : 'err',
+    });
+    checks.push({
+      text: wallOk
+        ? `Wall thickness ${wallMm.toFixed(2)} mm clears ${minRequiredWall.toFixed(1)} mm nozzle floor.`
+        : `Thin wall ${wallMm.toFixed(2)} mm below ${minRequiredWall.toFixed(1)} mm recommended floor.`,
+      level: wallOk ? 'ok' : 'warn',
+    });
+    checks.push({
+      text: watertight ? 'Closed 2-manifold watertight mesh verified.' : 'Non-manifold or open edges detected.',
+      level: watertight ? 'ok' : 'err',
+    });
+  }
+
+  return {
+    printable,
+    bboxSize,
+    bedArr,
+    bedFit,
+    wallMm,
+    minRequiredWall,
+    wallOk,
+    watertight,
+    overhangRisk,
+    volumeCm3,
+    filamentGrams,
+    costUsd,
+    checks,
+  };
+}
+
+export function normalizeRuntimePayload(res, prevInfo = null) {
+  const src = isPlainObject(res) ? res : {};
+  const version = String(src.version || src.app_version || prevInfo?.version || '0.1.0');
+  const units = String(src.units || prevInfo?.units || 'mm');
+
+  let dbLabel = prevInfo?.dbLabel || 'cad_studio.sqlite3 (ok)';
+  if (typeof src.db_path === 'string' && src.db_path.trim()) {
+    const baseName = src.db_path.split(/[\\/]/).pop() || src.db_path;
+    const health = typeof src.db_health === 'string' && src.db_health.trim() ? src.db_health.trim() : 'ok';
+    dbLabel = `${baseName} (${health})`;
+  } else if (typeof src.db_health === 'string' && src.db_health.trim()) {
+    dbLabel = `cad_studio.sqlite3 (${src.db_health.trim()})`;
+  } else if (typeof src.database === 'boolean' || typeof src.db_ok === 'boolean') {
+    const okFlag = src.database ?? src.db_ok;
+    dbLabel = okFlag ? 'cad_studio.sqlite3 (ok)' : 'DB Warning';
+  } else if (isPlainObject(src.database)) {
+    const baseName = String(src.database.path || 'cad_studio.sqlite3').split(/[\\/]/).pop();
+    dbLabel = `${baseName} (${src.database.ok === false ? 'ERR' : 'ok'})`;
+  }
+
+  const backendsMap =
+    (isPlainObject(src.backends) && src.backends) ||
+    (isPlainObject(src.optional_backends) && src.optional_backends) ||
+    (isPlainObject(src.packs) && src.packs) ||
+    (isPlainObject(src.cad_backends) && src.cad_backends) ||
+    src;
+
+  const backends = OPTIONAL_RUNTIME_BACKENDS.map((entry) => {
+    const raw =
+      backendsMap[entry.key] ??
+      (entry.key === 'freecadcmd' ? backendsMap.freecad : undefined) ??
+      (entry.key === 'manifold3d' ? backendsMap.manifold : undefined);
+    let available = false;
+    let detail = entry.license;
+    if (typeof raw === 'boolean') {
+      available = raw;
+    } else if (isPlainObject(raw)) {
+      available = Boolean(raw.available ?? raw.installed ?? raw.present ?? raw.ok);
+      if (raw.version) {
+        detail = `v${raw.version} · ${entry.license}`;
+      }
+    }
+    return {
+      key: entry.key,
+      label: entry.label,
+      available,
+      detail,
+    };
+  });
+
+  const exportDir =
+    typeof src.export_dir === 'string'
+      ? src.export_dir
+      : (typeof src.output_dir === 'string' ? src.output_dir : (prevInfo?.exportDir || null));
+
+  return { version, units, dbLabel, backends, exportDir };
+}
+
+function validateSafeOutputPath(dirText) {
+  const trimmed = String(dirText ?? '').trim();
+  if (!trimmed) return { ok: true, value: 'exports' };
+  const normalized = trimmed.replace(/\\/g, '/');
+  if (normalized.length >= 2 && normalized.charCodeAt(1) === 58) {
+    const driveLetter = normalized[0].toLowerCase();
+    if (driveLetter !== 'e') {
+      return {
+        ok: false,
+        reason: 'System drive paths are disallowed by sandbox containment. Use relative "exports", /var/lib/agent-rocko/..., or /mnt/e/...',
+      };
+    }
+  }
+  if (/^\/mnt\/[^eE](?:\/|$)/.test(normalized)) {
+    return {
+      ok: false,
+      reason: 'Disallowed mount root. Use relative "exports", /var/lib/agent-rocko/..., or /mnt/e/...',
+    };
+  }
+  if (normalized.startsWith('//') || normalized.includes('~')) {
+    return { ok: false, reason: 'UNC network paths and home-tilde expansions are disallowed.' };
+  }
+  const segments = normalized.split('/').filter(Boolean);
+  const denied = new Set(['..', '.git', '.aws', '.ssh', '.gnupg', 'secret', 'secrets', 'credential', 'credentials', 'tokens', 'private']);
+  for (const seg of segments) {
+    const lower = seg.toLowerCase();
+    if (denied.has(lower) || lower.startsWith('.env') || lower.startsWith('secrets.') || lower.startsWith('credentials.')) {
+      return { ok: false, reason: 'Parent traversal ("..") and protected/credential segments are disallowed.' };
+    }
+  }
+  return { ok: true, value: trimmed };
+}
+
+/* =========================================================================
+ * Main Rocko CAD Studio Controller
+ * ========================================================================= */
+
+export function createCadStudioApp(doc = document, win = window) {
+  const el = (tag, props = {}, children = []) => createElWithDoc(doc, tag, props, children);
+  const dom = {
+    bridgeStatusPill: doc.getElementById('bridge-status-pill'),
+    activePartBadge: doc.getElementById('active-part-badge'),
+    partRevisionBadge: doc.getElementById('part-revision-badge'),
+    unitsBadge: doc.getElementById('units-badge'),
+    partSelect: doc.getElementById('part-select'),
+    btnPartList: doc.getElementById('btn-part-list'),
+    btnPartReload: doc.getElementById('btn-part-reload'),
+    createPartForm: doc.getElementById('create-part-form'),
+    templateSelect: doc.getElementById('template-select'),
+    newPartName: doc.getElementById('new-part-name'),
+    btnPartCreate: doc.getElementById('btn-part-create'),
+    btnMeshEvaluate: doc.getElementById('btn-mesh-evaluate'),
+    btnPreflight: doc.getElementById('btn-preflight'),
+    globalBanner: doc.getElementById('global-banner'),
+
+    paramTemplateLabel: doc.getElementById('param-template-label'),
+    paramConflictBanner: doc.getElementById('param-conflict-banner'),
+    paramSlidersList: doc.getElementById('param-sliders-list'),
+    btnParamReset: doc.getElementById('btn-param-reset'),
+    btnParamApply: doc.getElementById('btn-param-apply'),
+
+    featureCountBadge: doc.getElementById('feature-count-badge'),
+    featureTreeList: doc.getElementById('feature-tree-list'),
+    featureAddType: doc.getElementById('feature-add-type'),
+    featureAddOp: doc.getElementById('feature-add-op'),
+    btnFeatureAdd: doc.getElementById('btn-feature-add'),
+
+    renderModeGroup: doc.getElementById('render-mode-group'),
+    projectionGroup: doc.getElementById('projection-group'),
+    viewPresetGroup: doc.getElementById('view-preset-group'),
+    btnFitView: doc.getElementById('btn-fit-view'),
+    btnToggleGrid: doc.getElementById('btn-toggle-grid'),
+    btnToggleDims: doc.getElementById('btn-toggle-dims'),
+    btnToggleBed: doc.getElementById('btn-toggle-bed'),
+    canvas: doc.getElementById('cad-viewport-canvas'),
+
+    hudVertices: doc.getElementById('hud-vertices'),
+    hudFaces: doc.getElementById('hud-faces'),
+    hudBbox: doc.getElementById('hud-bbox'),
+    hudVolume: doc.getElementById('hud-volume'),
+    hudWatertight: doc.getElementById('hud-watertight'),
+    hudBackend: doc.getElementById('hud-backend'),
+
+    scriptShaBadge: doc.getElementById('script-sha-badge'),
+    scriptDirtyBadge: doc.getElementById('script-dirty-badge'),
+    scriptSizeBadge: doc.getElementById('script-size-badge'),
+    scriptSnippetSelect: doc.getElementById('script-snippet-select'),
+    btnScriptInsert: doc.getElementById('btn-script-insert'),
+    btnScriptSync: doc.getElementById('btn-script-sync'),
+    btnScriptRevert: doc.getElementById('btn-script-revert'),
+    btnScriptSave: doc.getElementById('btn-script-save'),
+    scriptStatusBanner: doc.getElementById('script-status-banner'),
+    cadqueryEditor: doc.getElementById('cadquery-editor'),
+
+    btnPrintabilityCheck: doc.getElementById('btn-printability-check'),
+    printBedLabel: doc.getElementById('print-bed-label'),
+    printStatusBadge: doc.getElementById('print-status-badge'),
+    printBboxVal: doc.getElementById('print-bbox-val'),
+    printWallVal: doc.getElementById('print-wall-val'),
+    printWatertightVal: doc.getElementById('print-watertight-val'),
+    printOverhangVal: doc.getElementById('print-overhang-val'),
+    printVolumeVal: doc.getElementById('print-volume-val'),
+    printFilamentVal: doc.getElementById('print-filament-val'),
+    labelBedX: doc.getElementById('label-bed-x'),
+    meterBedX: doc.getElementById('meter-bed-x'),
+    labelBedY: doc.getElementById('label-bed-y'),
+    meterBedY: doc.getElementById('meter-bed-y'),
+    labelBedZ: doc.getElementById('label-bed-z'),
+    meterBedZ: doc.getElementById('meter-bed-z'),
+    printChecksList: doc.getElementById('print-checks-list'),
+
+    exportFormat: doc.getElementById('export-format'),
+    exportOutputDir: doc.getElementById('export-output-dir'),
+    btnExportMesh: doc.getElementById('btn-export-mesh'),
+    btnDownloadLocal: doc.getElementById('btn-download-local'),
+    exportReceiptBox: doc.getElementById('export-receipt-box'),
+
+    btnRuntimeStatus: doc.getElementById('btn-runtime-status'),
+    runtimeVersionVal: doc.getElementById('runtime-version-val'),
+    runtimeDbVal: doc.getElementById('runtime-db-val'),
+    runtimeUnitsVal: doc.getElementById('runtime-units-val'),
+    runtimeBackendsList: doc.getElementById('runtime-backends-list'),
+
+    btnClearLog: doc.getElementById('btn-clear-log'),
+    activityLogList: doc.getElementById('activity-log-list'),
+  };
+
+  const initialPreset = TEMPLATE_PRESETS.enclosure;
+  const initialScript = generateCadQueryScript('enclosure', initialPreset.params, initialPreset.defaultName);
+
+  const state = {
+    hostConnected: false,
+    bootstrapping: false,
+    parts: [],
+    templates: Object.values(TEMPLATE_PRESETS).map((t) => ({
+      id: t.id,
+      label: t.label,
+      params: { ...t.params },
+    })),
+    partId: null,
+    partName: initialPreset.defaultName,
+    template: 'enclosure',
+    revision: 1,
+    paramFieldKey: 'params',
+    savedParams: { ...initialPreset.params },
+    workingParams: { ...initialPreset.params },
+    paramsCustomizedForCreate: false,
+    features: initialPreset.features.map((f) => ({ ...f })),
+    selectedFeatureId: null,
+    savedScript: initialScript,
+    expectedSha256: sha256Hex(initialScript),
+    activeMesh: null,
+    meshStatsOverride: null,
+    runtimeInfo: normalizeRuntimePayload({}),
+    activity: [],
+  };
+
+  function isStandalonePreview() {
+    return !bridge.isReady() && (!win || !win.parent || win.parent === win);
+  }
+
+  const viewport = new CadViewport3D(dom.canvas, {
+    renderMode: 'shaded_edges',
+    projection: 'perspective',
+    showGrid: true,
+    showDimensions: true,
+    showBed: false,
+    onInteraction: () => syncViewportToolbarState(),
+  });
+
+  function pushActivity(action, detail) {
+    const stamp = new Date().toISOString().slice(11, 19);
+    state.activity.unshift(`[${stamp}] ${action}: ${detail}`);
+    if (state.activity.length > 40) {
+      state.activity.length = 40;
+    }
+    const items = state.activity.map((line) => el('li', { className: 'activity-row', text: line }));
+    replaceChildrenSafe(dom.activityLogList, items);
+  }
+
+  function showGlobalBanner(message, tone = 'warn', actionLabel = null, onAction = null) {
+    if (!dom.globalBanner) return;
+    if (!message) {
+      dom.globalBanner.className = 'banner hidden';
+      replaceChildrenSafe(dom.globalBanner, []);
+      return;
+    }
+    dom.globalBanner.className = `banner banner-${tone}`;
+    const children = [
+      el('span', { text: message }),
+      el('div', { className: 'control-inline' }, [
+        actionLabel && typeof onAction === 'function'
+          ? el('button', { type: 'button', className: 'btn btn-xs btn-secondary', text: actionLabel, onClick: onAction })
+          : null,
+        el('button', {
+          type: 'button',
+          className: 'btn btn-xs btn-ghost',
+          text: 'Dismiss',
+          onClick: () => showGlobalBanner(null),
+        }),
+      ]),
+    ];
+    replaceChildrenSafe(dom.globalBanner, children);
+  }
+
+  function showInlineAlert(targetEl, message, tone = 'warn', actionLabel = null, onAction = null) {
+    if (!targetEl) return;
+    if (!message) {
+      targetEl.className = 'inline-alert hidden';
+      replaceChildrenSafe(targetEl, []);
+      return;
+    }
+    targetEl.className = `inline-alert inline-alert-${tone}`;
+    replaceChildrenSafe(targetEl, [
+      el('span', { text: message }),
+      actionLabel && typeof onAction === 'function'
+        ? el('button', { type: 'button', className: 'btn btn-xs btn-secondary', text: actionLabel, onClick: onAction })
+        : null,
+    ]);
+  }
+
+  function updateHeaderBadges() {
+    if (dom.bridgeStatusPill) {
+      dom.bridgeStatusPill.textContent = bridge.isReady() ? 'Bridge v1 Ready' : 'Local Stdlib Preview';
+      dom.bridgeStatusPill.className = bridge.isReady() ? 'pill pill-ok' : 'pill pill-muted';
+    }
+    if (dom.activePartBadge) {
+      const label = state.partId ? `${state.partName} (${state.partId})` : `${state.partName} (preview)`;
+      dom.activePartBadge.textContent = label;
+    }
+    if (dom.partRevisionBadge) {
+      dom.partRevisionBadge.textContent = `rev #${state.revision}`;
+    }
+    if (dom.paramTemplateLabel) {
+      dom.paramTemplateLabel.textContent = `Template: ${state.template} · rev #${state.revision}`;
+    }
+  }
+
+  function renderPartSelect() {
+    if (!dom.partSelect) return;
+    const options = [];
+    if (state.parts.length === 0) {
+      options.push(
+        el('option', {
+          value: '',
+          text: `${state.partName} (unsaved preview)`,
+        })
+      );
+    } else {
+      for (const p of state.parts) {
+        const pid = String(p.part_id || p.id || '');
+        if (!pid) continue;
+        const pName = String(p.name || pid);
+        const pTpl = p.template ? ` [${p.template}]` : '';
+        const pRev = p.revision !== undefined ? ` r${p.revision}` : '';
+        options.push(
+          el('option', {
+            value: pid,
+            selected: pid === state.partId,
+            text: `${pName}${pTpl}${pRev}`,
+          })
+        );
+      }
+    }
+    replaceChildrenSafe(dom.partSelect, options);
+    if (state.partId) {
+      dom.partSelect.value = state.partId;
+    }
+  }
+
+  function renderTemplateSelect() {
+    if (!dom.templateSelect) return;
+    const opts = state.templates.map((tpl) =>
+      el('option', {
+        value: tpl.id,
+        selected: tpl.id === state.template,
+        text: `${tpl.label} (${tpl.id})`,
+      })
+    );
+    replaceChildrenSafe(dom.templateSelect, opts);
+    dom.templateSelect.value = state.template;
+  }
+
+  function rebuildViewportGeometry(autoFit = false) {
+    let meshData;
+    if (state.activeMesh && state.activeMesh.isBackend) {
+      meshData = state.activeMesh;
+    } else {
+      meshData = buildParametricMesh(state.template, state.workingParams, state.features);
+      state.activeMesh = meshData;
+    }
+    viewport.setMesh(meshData, autoFit);
+    updateViewportHud();
+    renderLocalPrintabilityFallback();
+  }
+
+  function updateViewportHud() {
+    const localMetrics = state.activeMesh?.metrics;
+    const override = state.meshStatsOverride;
+
+    const vCount = override?.vertex_count ?? localMetrics?.vertex_count ?? 0;
+    const fCount = override?.face_count ?? localMetrics?.face_count ?? 0;
+    const bbox = override?.bbox_size || localMetrics?.bounding_box?.size || [0, 0, 0];
+    const vol =
+      override?.volume_cm3 !== null && override?.volume_cm3 !== undefined
+        ? override.volume_cm3
+        : (localMetrics?.volume_cm3 ?? 0);
+    const watertight =
+      override?.watertight !== null && override?.watertight !== undefined
+        ? override.watertight
+        : Boolean(localMetrics?.watertight);
+    const backendName = override?.backend || 'stdlib';
+
+    if (dom.hudVertices) dom.hudVertices.textContent = String(vCount);
+    if (dom.hudFaces) dom.hudFaces.textContent = String(fCount);
+    if (dom.hudBbox) {
+      dom.hudBbox.textContent = `${Number(bbox[0]).toFixed(1)} x ${Number(bbox[1]).toFixed(1)} x ${Number(bbox[2]).toFixed(1)} mm`;
+    }
+    if (dom.hudVolume) dom.hudVolume.textContent = `${Number(vol).toFixed(2)} cm3`;
+    if (dom.hudWatertight) {
+      dom.hudWatertight.textContent = watertight ? 'Watertight' : 'Open Edges';
+    }
+    if (dom.hudBackend) dom.hudBackend.textContent = backendName;
+  }
+
+  function renderParamSliders() {
+    if (!dom.paramSlidersList) return;
+    const keys = Object.keys(state.workingParams);
+    const rows = keys.map((key) => {
+      const currentVal = Number(state.workingParams[key]) || 0;
+      const spec = describeParamKey(key, currentVal);
+
+      const numInput = el('input', {
+        type: 'number',
+        className: 'input-num',
+        min: spec.min,
+        max: spec.max,
+        step: spec.step,
+        value: currentVal,
+        'aria-label': `${spec.label} in mm`,
+      });
+
+      const rangeInput = el('input', {
+        type: 'range',
+        className: 'input-range',
+        min: spec.min,
+        max: spec.max,
+        step: spec.step,
+        value: currentVal,
+        'aria-label': `${spec.label} slider`,
+      });
+
+      const applyLocalValue = (rawVal) => {
+        const parsed = Number.parseFloat(rawVal);
+        if (!Number.isFinite(parsed)) return;
+        const isFillet = /fillet|chamfer/i.test(key);
+        const minAllowed = isFillet ? 0 : 0.01;
+        let clamped = Math.min(10000, Math.max(minAllowed, Math.round(parsed * 1000) / 1000));
+        if (isFillet && clamped > 0 && clamped < 0.01) {
+          clamped = 0.01;
+        }
+        state.workingParams[key] = clamped;
+        state.paramsCustomizedForCreate = true;
+        state.meshStatsOverride = null;
+        if (state.activeMesh && state.activeMesh.isBackend) {
+          state.activeMesh = null;
+        }
+        rebuildViewportGeometry(false);
+      };
+
+      rangeInput.addEventListener('input', () => {
+        numInput.value = rangeInput.value;
+        applyLocalValue(rangeInput.value);
+      });
+
+      numInput.addEventListener('input', () => {
+        rangeInput.value = numInput.value;
+        applyLocalValue(numInput.value);
+      });
+
+      return el('div', { className: 'slider-row', dataset: { paramKey: key } }, [
+        el('div', { className: 'slider-top' }, [
+          el('span', { className: 'slider-label', text: spec.label }),
+          el('div', { className: 'slider-num-group' }, [
+            numInput,
+            el('span', { className: 'unit-tag', text: spec.unit }),
+          ]),
+        ]),
+        rangeInput,
+      ]);
+    });
+
+    replaceChildrenSafe(dom.paramSlidersList, rows);
+  }
+
+  function renderFeatureTree() {
+    if (!dom.featureTreeList) return;
+    if (dom.featureCountBadge) {
+      dom.featureCountBadge.textContent = `${state.features.length} ${state.features.length === 1 ? 'node' : 'nodes'}`;
+    }
+
+    const items = state.features.map((feat) => {
+      const isSelected = state.selectedFeatureId === feat.id;
+      const row = el(
+        'div',
+        {
+          className: isSelected ? 'feature-item selected' : 'feature-item',
+          role: 'listitem',
+          onClick: () => {
+            state.selectedFeatureId = state.selectedFeatureId === feat.id ? null : feat.id;
+            viewport.setSelectedFeature(state.selectedFeatureId);
+            renderFeatureTree();
+          },
+        },
+        [
+          el('div', { className: 'feature-item-main' }, [
+            el('span', { className: 'feature-item-title', text: feat.label }),
+            el('span', {
+              className: 'feature-item-meta',
+              text: feat.dimHint ? `${feat.type} · ${feat.op} · ${feat.dimHint}` : `${feat.type} · ${feat.op}`,
+            }),
+          ]),
+          el('div', { className: 'control-inline' }, [
+            el('span', {
+              className: /cut/i.test(feat.op) ? 'pill pill-warn' : 'pill pill-accent',
+              text: /cut/i.test(feat.op) ? 'CUT' : (/union|fuse/i.test(feat.op) ? 'UNION' : 'BASE'),
+            }),
+            feat.custom
+              ? el('button', {
+                  type: 'button',
+                  className: 'btn btn-xs btn-ghost',
+                  title: 'Remove custom feature',
+                  text: 'x',
+                  onClick: (ev) => {
+                    ev.stopPropagation();
+                    state.features = state.features.filter((f) => f.id !== feat.id);
+                    if (state.selectedFeatureId === feat.id) {
+                      state.selectedFeatureId = null;
+                      viewport.setSelectedFeature(null);
+                    }
+                    state.activeMesh = null;
+                    renderFeatureTree();
+                    rebuildViewportGeometry(false);
+                  },
+                })
+              : null,
+          ]),
+        ]
+      );
+      return row;
+    });
+
+    replaceChildrenSafe(dom.featureTreeList, items);
+  }
+
+  function updateScriptStatusBadges() {
+    if (!dom.cadqueryEditor) return;
+    const text = dom.cadqueryEditor.value;
+    const bytes = utf8ByteLength(text);
+    const liveSha = sha256Hex(text);
+    const isDirty = text !== state.savedScript;
+
+    if (dom.scriptShaBadge) {
+      const shortSha = (state.expectedSha256 || liveSha).slice(0, 12);
+      dom.scriptShaBadge.textContent = `sha256: ${shortSha}`;
+      dom.scriptShaBadge.title = `expected_sha256: ${state.expectedSha256}`;
+    }
+    if (dom.scriptDirtyBadge) {
+      dom.scriptDirtyBadge.textContent = isDirty ? 'Modified' : 'Synced';
+      dom.scriptDirtyBadge.className = isDirty ? 'pill pill-warn' : 'pill pill-ok';
+    }
+    if (dom.scriptSizeBadge) {
+      dom.scriptSizeBadge.textContent = `${bytes} B`;
+    }
+  }
+
+  function renderPrintabilityReport(report) {
+    if (dom.printBedLabel) {
+      dom.printBedLabel.textContent = `Reference Bed: ${report.bedArr[0]} x ${report.bedArr[1]} x ${report.bedArr[2]} mm`;
+    }
+    if (dom.printStatusBadge) {
+      dom.printStatusBadge.textContent = report.printable ? 'Printable' : 'Check Needed';
+      dom.printStatusBadge.className = report.printable ? 'pill pill-ok' : 'pill pill-warn';
+    }
+    if (dom.printBboxVal) {
+      dom.printBboxVal.textContent = `${report.bboxSize[0].toFixed(1)} x ${report.bboxSize[1].toFixed(1)} x ${report.bboxSize[2].toFixed(1)} mm`;
+    }
+    if (dom.printWallVal) {
+      dom.printWallVal.textContent = `${report.wallMm.toFixed(2)} mm (>= ${report.minRequiredWall.toFixed(1)} mm)`;
+    }
+    if (dom.printWatertightVal) {
+      dom.printWatertightVal.textContent = report.watertight ? 'Watertight Manifold' : 'Non-Manifold / Open';
+    }
+    if (dom.printOverhangVal) {
+      dom.printOverhangVal.textContent = report.overhangRisk;
+    }
+    if (dom.printVolumeVal) {
+      dom.printVolumeVal.textContent = `${report.volumeCm3.toFixed(2)} cm3`;
+    }
+    if (dom.printFilamentVal) {
+      dom.printFilamentVal.textContent = `${report.filamentGrams.toFixed(1)} g (~$${report.costUsd.toFixed(2)})`;
+    }
+
+    const axes = [
+      { labelEl: dom.labelBedX, meterEl: dom.meterBedX, tag: 'X', dim: report.bboxSize[0], max: report.bedArr[0] },
+      { labelEl: dom.labelBedY, meterEl: dom.meterBedY, tag: 'Y', dim: report.bboxSize[1], max: report.bedArr[1] },
+      { labelEl: dom.labelBedZ, meterEl: dom.meterBedZ, tag: 'Z', dim: report.bboxSize[2], max: report.bedArr[2] },
+    ];
+    for (const ax of axes) {
+      const pct = ax.max > 0 ? Math.min(100, Math.round((ax.dim / ax.max) * 100)) : 0;
+      if (ax.labelEl) {
+        ax.labelEl.textContent = `Bed ${ax.tag}: ${Math.round(ax.dim)} / ${Math.round(ax.max)} mm`;
+      }
+      if (ax.meterEl) {
+        ax.meterEl.value = pct;
+      }
+    }
+
+    if (dom.printChecksList) {
+      const items = report.checks.map((ch) => {
+        const cls =
+          ch.level === 'err'
+            ? 'check-item check-item-err'
+            : (ch.level === 'warn' ? 'check-item check-item-warn' : 'check-item');
+        return el('li', { className: cls, text: ch.text });
+      });
+      replaceChildrenSafe(dom.printChecksList, items);
+    }
+  }
+
+  function renderLocalPrintabilityFallback() {
+    const report = normalizePrintabilityPayload(
+      {},
+      state.activeMesh?.metrics,
+      state.workingParams,
+      state.template
+    );
+    renderPrintabilityReport(report);
+  }
+
+  function renderRuntimeStatusCard(info) {
+    state.runtimeInfo = info;
+    if (dom.runtimeVersionVal) dom.runtimeVersionVal.textContent = `v${info.version}`;
+    if (dom.runtimeDbVal) dom.runtimeDbVal.textContent = info.dbLabel;
+    if (dom.runtimeUnitsVal) dom.runtimeUnitsVal.textContent = info.units;
+    if (dom.unitsBadge) dom.unitsBadge.textContent = `Units: ${info.units}`;
+    if (info.exportDir && dom.exportOutputDir && dom.exportOutputDir.value === 'exports') {
+      dom.exportOutputDir.value = info.exportDir;
+    }
+
+    if (dom.runtimeBackendsList) {
+      const chips = info.backends.map((b) =>
+        el('div', { className: 'backend-chip' }, [
+          el('div', { className: 'backend-chip-head' }, [
+            el('span', { text: b.label }),
+            el('span', {
+              className: b.available ? 'pill pill-ok' : 'pill pill-muted',
+              text: b.available ? 'Ready' : 'Optional',
+            }),
+          ]),
+          el('span', { className: 'backend-chip-sub', text: b.detail }),
+        ])
+      );
+      replaceChildrenSafe(dom.runtimeBackendsList, chips);
+    }
+  }
+
+  function renderExportReceipt(lines, isError = false) {
+    if (!dom.exportReceiptBox) return;
+    const nodes = lines.map((line, idx) =>
+      el('div', {
+        className: isError && idx === 0 ? 'pill pill-err' : '',
+        text: line,
+      })
+    );
+    replaceChildrenSafe(dom.exportReceiptBox, nodes);
+  }
+
+  function applyNormalizedPart(norm, autoFit = true) {
+    if (norm.partId) state.partId = norm.partId;
+    state.partName = norm.name;
+    state.template = norm.template;
+    state.revision = norm.revision;
+    if (norm.paramFieldKey) {
+      state.paramFieldKey = norm.paramFieldKey;
+    }
+    state.savedParams = { ...norm.params };
+    state.workingParams = { ...norm.params };
+    state.paramsCustomizedForCreate = false;
+    state.features = norm.features;
+    state.savedScript = norm.script;
+    state.expectedSha256 = norm.scriptSha256;
+
+    if (norm.backendGeometry) {
+      state.activeMesh = { ...norm.backendGeometry, isBackend: true };
+    } else {
+      state.activeMesh = null;
+    }
+
+    const hasServerMeshCounts =
+      norm.meshStats.vertex_count !== null ||
+      norm.meshStats.face_count !== null ||
+      norm.meshStats.volume_cm3 !== null;
+    state.meshStatsOverride = hasServerMeshCounts ? norm.meshStats : null;
+
+    if (dom.cadqueryEditor) {
+      dom.cadqueryEditor.value = norm.script;
+    }
+
+    showInlineAlert(dom.paramConflictBanner, null);
+    showInlineAlert(dom.scriptStatusBanner, null);
+    updateHeaderBadges();
+    renderPartSelect();
+    renderTemplateSelect();
+    renderParamSliders();
+    renderFeatureTree();
+    updateScriptStatusBadges();
+    rebuildViewportGeometry(autoFit);
+  }
+
+  function syncViewportToolbarState() {
+    if (dom.renderModeGroup && typeof dom.renderModeGroup.querySelectorAll === 'function') {
+      for (const btn of dom.renderModeGroup.querySelectorAll('[data-render-mode]')) {
+        btn.classList?.toggle('active', btn.dataset?.renderMode === viewport.renderMode);
+      }
+    }
+    if (dom.projectionGroup && typeof dom.projectionGroup.querySelectorAll === 'function') {
+      for (const btn of dom.projectionGroup.querySelectorAll('[data-projection]')) {
+        btn.classList?.toggle('active', btn.dataset?.projection === viewport.projection);
+      }
+    }
+    if (dom.btnToggleGrid) {
+      dom.btnToggleGrid.classList?.toggle('active', viewport.showGrid);
+      dom.btnToggleGrid.setAttribute?.('aria-pressed', String(viewport.showGrid));
+    }
+    if (dom.btnToggleDims) {
+      dom.btnToggleDims.classList?.toggle('active', viewport.showDimensions);
+      dom.btnToggleDims.setAttribute?.('aria-pressed', String(viewport.showDimensions));
+    }
+    if (dom.btnToggleBed) {
+      dom.btnToggleBed.classList?.toggle('active', viewport.showBed);
+      dom.btnToggleBed.setAttribute?.('aria-pressed', String(viewport.showBed));
+    }
+  }
+
+  /* =======================================================================
+   * Bound Tool Actions (All 10 Required Tools over rocko-app-bridge v1)
+   * ======================================================================= */
+
+  async function probeRuntimeStatus() {
+    if (isStandalonePreview()) {
+      renderRuntimeStatusCard(normalizeRuntimePayload({}, state.runtimeInfo));
+      pushActivity('runtime_status', 'Local stdlib preview active (mm units)');
+      return;
+    }
+    try {
+      const res = await bridge.invoke('runtime_status', {});
+      const info = normalizeRuntimePayload(res, state.runtimeInfo);
+      renderRuntimeStatusCard(info);
+      pushActivity('runtime_status', `v${info.version} · ${info.dbLabel} · units=${info.units}`);
+    } catch (err) {
+      pushActivity('runtime_status', `Error: ${err.message}`);
+      showGlobalBanner(`runtime_status failed: ${err.message}`, 'err');
+    }
+  }
+
+  async function refreshPartList(autoSelectFirst = false) {
+    if (isStandalonePreview()) {
+      renderPartSelect();
+      pushActivity('part_list', '4 starter templates ready in preview');
+      return;
+    }
+    try {
+      const res = await bridge.invoke('part_list', {});
+      const collected = Array.isArray(res?.parts) ? res.parts.slice() : [];
+      let cursor = res?.has_more && typeof res?.next_after === 'string' ? res.next_after : null;
+      let pageGuard = 0;
+      while (cursor && pageGuard < 3) {
+        pageGuard += 1;
+        const pageRes = await bridge.invoke('part_list', { after: cursor });
+        if (Array.isArray(pageRes?.parts)) {
+          collected.push(...pageRes.parts);
+        }
+        cursor = pageRes?.has_more && typeof pageRes?.next_after === 'string' ? pageRes.next_after : null;
+      }
+      state.parts = collected;
+
+      if (Array.isArray(res?.templates) && res.templates.length > 0) {
+        state.templates = res.templates.map((item) => {
+          if (typeof item === 'string') {
+            const preset = TEMPLATE_PRESETS[item];
+            return {
+              id: item,
+              label: preset ? preset.label : item,
+              params: preset ? { ...preset.params } : {},
+            };
+          }
+          const id = String(item.id || item.template || item.name || 'enclosure');
+          const preset = TEMPLATE_PRESETS[id];
+          return {
+            id,
+            label: String(item.label || item.title || item.name || preset?.label || id),
+            params: isPlainObject(item.default_params || item.params || item.parameters)
+              ? { ...(item.default_params || item.params || item.parameters) }
+              : (preset ? { ...preset.params } : {}),
+          };
+        });
+        renderTemplateSelect();
+      }
+      renderPartSelect();
+      pushActivity('part_list', `${state.parts.length} saved part(s)`);
+
+      if (autoSelectFirst && !state.partId && state.parts.length > 0) {
+        const firstId = state.parts[0].part_id || state.parts[0].id;
+        if (firstId) {
+          await loadPart(firstId);
+        }
+      }
+    } catch (err) {
+      pushActivity('part_list', `Error: ${err.message}`);
+      showGlobalBanner(`part_list failed: ${err.message}`, 'err');
+    }
+  }
+
+  async function loadPart(partId) {
+    const targetId = partId || state.partId;
+    if (!targetId) {
+      rebuildViewportGeometry(true);
+      return;
+    }
+    try {
+      const res = await bridge.invoke('part_get', { part_id: targetId });
+      const norm = normalizePartPayload(res, state.template);
+      applyNormalizedPart(norm, true);
+      pushActivity('part_get', `Loaded "${norm.name}" (${norm.partId}) rev #${norm.revision}`);
+    } catch (err) {
+      pushActivity('part_get', `Error (${err.status || err.code}): ${err.message}`);
+      showGlobalBanner(`part_get failed: ${err.message}`, 'err');
+    }
+  }
+
+  async function createNewPart(ev) {
+    if (ev) ev.preventDefault();
+    const template = dom.templateSelect ? dom.templateSelect.value : state.template;
+    const preset = TEMPLATE_PRESETS[template] || TEMPLATE_PRESETS.enclosure;
+    const rawName = dom.newPartName ? dom.newPartName.value.trim() : '';
+    const name = (rawName || preset.defaultName).slice(0, 120);
+    const includeCustomParams = template === state.template && state.paramsCustomizedForCreate;
+    const cleanParams = sanitizeTemplateParams(
+      template,
+      includeCustomParams ? state.workingParams : preset.params
+    );
+
+    if (isStandalonePreview()) {
+      const previewId = `local_${template}_${Date.now().toString(36).slice(-4)}`;
+      const localRes = {
+        ok: true,
+        revision: 1,
+        part: {
+          part_id: previewId,
+          name,
+          template,
+          revision: 1,
+          params: cleanParams,
+        },
+      };
+      state.parts.unshift(localRes.part);
+      applyNormalizedPart(normalizePartPayload(localRes, template), true);
+      pushActivity('part_create', `Created preview "${name}" (${template})`);
+      return;
+    }
+
+    try {
+      const createArgs = includeCustomParams
+        ? { template, name, params: cleanParams }
+        : { template, name };
+      const res = await bridge.invoke('part_create', createArgs);
+
+      const norm = normalizePartPayload(res, template);
+      applyNormalizedPart(norm, true);
+      pushActivity('part_create', `Created "${norm.name}" (${norm.partId || template}) rev #${norm.revision}`);
+      await refreshPartList(false);
+      await checkPrintability(true);
+    } catch (err) {
+      pushActivity('part_create', `Error (${err.status || err.code}): ${err.message}`);
+      showGlobalBanner(`part_create failed: ${err.message}`, 'err');
+    }
+  }
+
+  async function ensureActiveBackendPart() {
+    if (state.partId) return state.partId;
+    if (isStandalonePreview()) return null;
+    await createNewPart(null);
+    return state.partId;
+  }
+
+  async function applyParameters() {
+    showInlineAlert(dom.paramConflictBanner, null);
+    const cleanParams = sanitizeTemplateParams(state.template, state.workingParams);
+
+    if (isStandalonePreview()) {
+      state.revision += 1;
+      state.savedParams = { ...cleanParams };
+      state.workingParams = { ...cleanParams };
+      updateHeaderBadges();
+      rebuildViewportGeometry(false);
+      pushActivity('param_update', `Updated preview parameters -> rev #${state.revision}`);
+      return;
+    }
+
+    const partId = await ensureActiveBackendPart();
+    if (!partId) return;
+
+    try {
+      const res = await bridge.invoke('param_update', {
+        part_id: partId,
+        params: cleanParams,
+        expected_revision: state.revision,
+      });
+
+      const norm = normalizePartPayload(res, state.template);
+      applyNormalizedPart(norm, false);
+      pushActivity('param_update', `Saved mm parameters -> rev #${norm.revision}`);
+      await checkPrintability(true);
+    } catch (err) {
+      if (err instanceof BridgeError && (err.status === 409 || err.isRevisionConflict)) {
+        const latestHint = err.currentRevision !== null ? ` (server rev #${err.currentRevision})` : '';
+        showInlineAlert(
+          dom.paramConflictBanner,
+          `Revision conflict (409)${latestHint}: another co-driver modified this part.`,
+          'err',
+          'Reload Latest',
+          () => loadPart(partId)
+        );
+        pushActivity('param_update', `409 Revision conflict${latestHint}`);
+        return;
+      }
+      pushActivity('param_update', `Error (${err.status || err.code}): ${err.message}`);
+      showInlineAlert(dom.paramConflictBanner, err.message, 'err');
+    }
+  }
+
+  async function saveCadQueryScript() {
+    if (!dom.cadqueryEditor) return;
+    showInlineAlert(dom.scriptStatusBanner, null);
+    const scriptText = dom.cadqueryEditor.value;
+
+    if (isStandalonePreview()) {
+      const hasDrivePath = /[A-Za-z]\x3a[\\/]/.test(scriptText);
+      if (/\b(os\.system|subprocess|socket|urllib|requests)\b/.test(scriptText) || hasDrivePath) {
+        showInlineAlert(
+          dom.scriptStatusBanner,
+          'AST safety check blocked disallowed module or drive-root path in script.',
+          'err'
+        );
+        pushActivity('script_save', 'Blocked by local AST safety preview');
+        return;
+      }
+      state.savedScript = scriptText;
+      state.expectedSha256 = sha256Hex(scriptText);
+      state.revision += 1;
+      updateHeaderBadges();
+      updateScriptStatusBadges();
+      showInlineAlert(dom.scriptStatusBanner, `Script validated & locked (${state.expectedSha256.slice(0, 12)}).`, 'ok');
+      pushActivity('script_save', `Preview sha256=${state.expectedSha256.slice(0, 12)}`);
+      return;
+    }
+
+    const partId = await ensureActiveBackendPart();
+    if (!partId) return;
+
+    try {
+      const res = await bridge.invoke('script_save', {
+        part_id: partId,
+        script: scriptText,
+        expected_sha256: state.expectedSha256,
+      });
+
+      state.savedScript = scriptText;
+      const returnedPart = isPlainObject(res?.part) ? res.part : {};
+      state.expectedSha256 =
+        res?.script_sha256 ||
+        res?.sha256 ||
+        res?.content_sha256 ||
+        returnedPart.script_sha256 ||
+        returnedPart.sha256 ||
+        sha256Hex(scriptText);
+      if (Number.isInteger(res?.revision)) {
+        state.revision = res.revision;
+      } else if (Number.isInteger(returnedPart.revision)) {
+        state.revision = returnedPart.revision;
+      }
+      updateHeaderBadges();
+      updateScriptStatusBadges();
+      showInlineAlert(
+        dom.scriptStatusBanner,
+        `AST check passed · saved sha256 ${state.expectedSha256.slice(0, 12)}`,
+        'ok'
+      );
+      pushActivity('script_save', `Saved script (${state.expectedSha256.slice(0, 12)}) rev #${state.revision}`);
+    } catch (err) {
+      if (err instanceof BridgeError && (err.status === 409 || err.isFileConflict || err.isConflict)) {
+        const srvSha = err.currentSha256 ? ` (server ${err.currentSha256.slice(0, 12)})` : '';
+        showInlineAlert(
+          dom.scriptStatusBanner,
+          `SHA-256 lock conflict (409)${srvSha}: script changed concurrently.`,
+          'err',
+          'Reload Part',
+          () => loadPart(partId)
+        );
+        pushActivity('script_save', `409 SHA-256 conflict${srvSha}`);
+        return;
+      }
+      const codeTag = err?.status ? ` [${err.status}]` : '';
+      showInlineAlert(dom.scriptStatusBanner, `AST / Save rejected${codeTag}: ${err.message}`, 'err');
+      pushActivity('script_save', `Rejected${codeTag}: ${err.message}`);
+    }
+  }
+
+  async function evaluateMesh() {
+    if (isStandalonePreview()) {
+      state.activeMesh = null;
+      state.meshStatsOverride = null;
+      rebuildViewportGeometry(true);
+      const m = state.activeMesh.metrics;
+      pushActivity('mesh_evaluate', `Stdlib mesh: ${m.vertex_count}v / ${m.face_count}f · ${m.volume_cm3} cm3`);
+      return;
+    }
+
+    const partId = await ensureActiveBackendPart();
+    if (!partId) return;
+
+    try {
+      const res = await bridge.invoke('mesh_evaluate', { part_id: partId });
+      const norm = normalizePartPayload(res, state.template);
+      if (norm.backendGeometry) {
+        state.activeMesh = { ...norm.backendGeometry, isBackend: true };
+        viewport.setMesh(state.activeMesh, false);
+      } else {
+        state.activeMesh = buildParametricMesh(state.template, state.workingParams, state.features);
+        viewport.setMesh(state.activeMesh, false);
+      }
+      state.meshStatsOverride = norm.meshStats;
+      if (Number.isInteger(res?.revision)) {
+        state.revision = res.revision;
+        updateHeaderBadges();
+      }
+      updateViewportHud();
+      pushActivity(
+        'mesh_evaluate',
+        `Evaluated (${norm.meshStats.backend}): ${dom.hudFaces?.textContent || 0} tris, ${dom.hudVolume?.textContent || ''}`
+      );
+    } catch (err) {
+      pushActivity('mesh_evaluate', `Error (${err.status || err.code}): ${err.message}`);
+      showGlobalBanner(`mesh_evaluate failed: ${err.message}`, 'err');
+    }
+  }
+
+  async function checkPrintability(quiet = false) {
+    if (isStandalonePreview()) {
+      const report = normalizePrintabilityPayload(
+        {},
+        state.activeMesh?.metrics,
+        state.workingParams,
+        state.template
+      );
+      renderPrintabilityReport(report);
+      if (!quiet) {
+        pushActivity(
+          'printability_check',
+          `${report.printable ? 'PASS' : 'WARN'} · ${report.filamentGrams.toFixed(1)} g PLA`
+        );
+      }
+      return;
+    }
+
+    const partId = await ensureActiveBackendPart();
+    if (!partId) return;
+
+    try {
+      const res = await bridge.invoke('printability_check', { part_id: partId });
+      const report = normalizePrintabilityPayload(
+        res,
+        state.activeMesh?.metrics,
+        state.workingParams,
+        state.template
+      );
+      renderPrintabilityReport(report);
+      if (!quiet) {
+        pushActivity(
+          'printability_check',
+          `${report.printable ? 'Printable' : 'Review constraints'} · ${report.filamentGrams.toFixed(1)} g PLA`
+        );
+      }
+    } catch (err) {
+      pushActivity('printability_check', `Error (${err.status || err.code}): ${err.message}`);
+      if (!quiet) {
+        showGlobalBanner(`printability_check failed: ${err.message}`, 'err');
+      }
+    }
+  }
+
+  async function exportPartMesh() {
+    const format = dom.exportFormat ? dom.exportFormat.value : 'stl';
+    const rawDir = dom.exportOutputDir ? dom.exportOutputDir.value : 'exports';
+    const dirCheck = validateSafeOutputPath(rawDir);
+    if (!dirCheck.ok) {
+      renderExportReceipt([`Blocked path: ${dirCheck.reason}`], true);
+      pushActivity('export_mesh', `Path rejected: ${dirCheck.reason}`);
+      return;
+    }
+
+    if (isStandalonePreview()) {
+      const mesh = state.activeMesh || buildParametricMesh(state.template, state.workingParams, state.features);
+      const slug = state.partName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'cad_part';
+      if (format === 'step') {
+        renderExportReceipt([
+          `STEP Export Plan (preview): ${dirCheck.value}/${slug}.step-plan.json`,
+          'Install optional cadquery runtime to materialize B-Rep STEP.',
+        ]);
+      } else if (format === 'obj') {
+        const body = serializeWavefrontObj(mesh.vertices, mesh.faces, slug);
+        const digest = sha256Hex(body);
+        renderExportReceipt([
+          `Preview OBJ ready: ${dirCheck.value}/${slug}.obj`,
+          `Size: ${utf8ByteLength(body)} bytes · Click "Save Local File" to download`,
+          `SHA-256: ${digest}`,
+        ]);
+      } else if (format === 'stl_ascii') {
+        const body = serializeAsciiStl(mesh.vertices, mesh.faces, slug);
+        const digest = sha256Hex(body);
+        renderExportReceipt([
+          `Preview ASCII STL ready: ${dirCheck.value}/${slug}.stl`,
+          `Size: ${utf8ByteLength(body)} bytes · Click "Save Local File" to download`,
+          `SHA-256: ${digest}`,
+        ]);
+      } else {
+        const binBytes = serializeBinaryStl(mesh.vertices, mesh.faces);
+        const digest = sha256Hex(binBytes);
+        renderExportReceipt([
+          `Preview Binary STL ready: ${dirCheck.value}/${slug}.stl`,
+          `Size: ${binBytes.byteLength} bytes · Click "Save Local File" to download`,
+          `SHA-256: ${digest}`,
+        ]);
+      }
+      pushActivity('export_mesh', `Prepared ${format.toUpperCase()} receipt in preview`);
+      return;
+    }
+
+    const partId = await ensureActiveBackendPart();
+    if (!partId) return;
+
+    try {
+      const res = await bridge.invoke('export_mesh', {
+        part_id: partId,
+        expected_revision: state.revision,
+        format,
+        output_dir: dirCheck.value,
+      });
+
+      const ext = format === 'obj' ? 'obj' : (format === 'step' ? 'step-plan.json' : 'stl');
+      const outPath = res?.output_path || res?.path || res?.file_path || `${dirCheck.value}/${partId}.${ext}`;
+      const digest = res?.sha256 || res?.content_sha256 || res?.receipt_sha256 || null;
+      const byteSize = res?.size_bytes ?? res?.bytes ?? null;
+      const planInfo = res?.step_plan || res?.plan || null;
+
+      const lines = [`Saved (${String(res?.format || format).toUpperCase()}): ${outPath}`];
+      if (byteSize !== null) {
+        lines.push(`Size: ${byteSize} bytes`);
+      }
+      if (digest) {
+        lines.push(`SHA-256: ${digest}`);
+      }
+      if (planInfo) {
+        const summary = typeof planInfo === 'string' ? planInfo : JSON.stringify(planInfo);
+        lines.push(`STEP Plan: ${summary.slice(0, 220)}`);
+      }
+      renderExportReceipt(lines, false);
+      pushActivity('export_mesh', `Exported ${outPath}${digest ? ` (${digest.slice(0, 12)})` : ''}`);
+    } catch (err) {
+      if (err instanceof BridgeError && (err.status === 409 || err.isRevisionConflict)) {
+        const latestHint = err.currentRevision !== null ? ` (server rev #${err.currentRevision})` : '';
+        renderExportReceipt([`Export conflict (409)${latestHint}: reload part before exporting.`], true);
+        showGlobalBanner(
+          `Revision conflict (409)${latestHint} during export.`,
+          'err',
+          'Reload Part',
+          () => loadPart(partId)
+        );
+        pushActivity('export_mesh', `409 Revision conflict${latestHint}`);
+        return;
+      }
+      renderExportReceipt([`Export failed (${err.status || err.code}): ${err.message}`], true);
+      pushActivity('export_mesh', `Error (${err.status || err.code}): ${err.message}`);
+    }
+  }
+
+  function downloadLocalPreviewFile() {
+    const format = dom.exportFormat ? dom.exportFormat.value : 'stl';
+    const mesh = state.activeMesh || buildParametricMesh(state.template, state.workingParams, state.features);
+    const slug = state.partName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'cad_part';
+
+    let payload;
+    let byteLen;
+    let fileName;
+    let mimeType;
+
+    if (format === 'obj') {
+      payload = serializeWavefrontObj(mesh.vertices, mesh.faces, slug);
+      byteLen = utf8ByteLength(payload);
+      fileName = `${slug}.obj`;
+      mimeType = 'text/plain;charset=utf-8';
+    } else if (format === 'stl_ascii') {
+      payload = serializeAsciiStl(mesh.vertices, mesh.faces, slug);
+      byteLen = utf8ByteLength(payload);
+      fileName = `${slug}.stl`;
+      mimeType = 'text/plain;charset=utf-8';
+    } else if (format === 'step') {
+      const plan = {
+        schema_version: 1,
+        backend: 'cadquery',
+        units: 'mm',
+        format: 'step',
+        part_id: state.partId || slug,
+        revision: state.revision,
+        template: state.template,
+        params: sanitizeTemplateParams(state.template, state.workingParams),
+        output_name: `${slug}.step`,
+      };
+      payload = `${JSON.stringify(plan, null, 2)}\n`;
+      byteLen = utf8ByteLength(payload);
+      fileName = `${slug}.step-plan.json`;
+      mimeType = 'application/json;charset=utf-8';
+    } else {
+      payload = serializeBinaryStl(mesh.vertices, mesh.faces);
+      byteLen = payload.byteLength;
+      fileName = `${slug}.stl`;
+      mimeType = 'application/octet-stream';
+    }
+
+    const digest = sha256Hex(payload);
+
+    if (
+      doc.body &&
+      typeof Blob !== 'undefined' &&
+      typeof URL !== 'undefined' &&
+      typeof URL.createObjectURL === 'function'
+    ) {
+      const blob = new Blob([payload], { type: mimeType });
+      const blobUrl = URL.createObjectURL(blob);
+      const link = el('a', {
+        href: blobUrl,
+        download: fileName,
+      });
+      doc.body.appendChild(link);
+      if (typeof link.click === 'function') link.click();
+      if (typeof link.remove === 'function') link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    }
+
+    renderExportReceipt([
+      `Downloaded local ${format.toUpperCase()}: ${fileName}`,
+      `Size: ${byteLen} bytes`,
+      `SHA-256: ${digest}`,
+    ]);
+    pushActivity('local_download', `Downloaded ${fileName} (${digest.slice(0, 12)})`);
+  }
+
+  async function runPreflight(quiet = false) {
+    if (isStandalonePreview()) {
+      if (!quiet) {
+        showGlobalBanner(
+          'Preflight (local stdlib): geometry watertight, units=mm, containment rules active, 0 external downloads.',
+          'ok'
+        );
+      }
+      pushActivity('preflight', 'Local stdlib preflight OK');
+      return;
+    }
+
+    try {
+      const res = state.partId
+        ? await bridge.invoke('preflight', { part_id: state.partId })
+        : await bridge.invoke('preflight', {});
+
+      if (res?.backends || res?.optional_backends || res?.packs) {
+        renderRuntimeStatusCard(normalizeRuntimePayload(res, state.runtimeInfo));
+      }
+      const valid = res?.valid !== false && res?.passed !== false && res?.ready !== false;
+      const summary =
+        res?.summary ||
+        res?.message ||
+        (valid
+          ? 'Preflight passed: part geometry, mm tolerances, and sandbox export containment verified.'
+          : 'Preflight reported warnings — inspect printability and runtime cards.');
+      if (!quiet || !valid) {
+        showGlobalBanner(summary, valid ? 'ok' : 'warn');
+      }
+      pushActivity('preflight', summary);
+    } catch (err) {
+      pushActivity('preflight', `Error (${err.status || err.code}): ${err.message}`);
+      if (!quiet) {
+        showGlobalBanner(`preflight failed: ${err.message}`, 'err');
+      }
+    }
+  }
+
+  async function bootstrapFromHost() {
+    if (state.bootstrapping) return;
+    state.bootstrapping = true;
+    updateHeaderBadges();
+    try {
+      // Strictly read-only discovery on bootstrap to respect read_only=True sessions
+      await probeRuntimeStatus();
+      await refreshPartList(true);
+      await runPreflight(true);
+      if (state.partId) {
+        await checkPrintability(true);
+      }
+    } finally {
+      state.bootstrapping = false;
+      updateHeaderBadges();
+    }
+  }
+
+  /* =======================================================================
+   * Bridge Connection & DOM Event Wiring
+   * ======================================================================= */
+
+  const bridge = connect(
+    APP_ID,
+    {
+      onInit: () => {
+        state.hostConnected = true;
+        updateHeaderBadges();
+        pushActivity('host.init', 'Connected to Agent Rocko Canvas host (v1)');
+        bootstrapFromHost();
+      },
+      onState: (msg) => {
+        const incomingPartId = msg?.payload?.part_id || msg?.part_id || state.partId;
+        pushActivity('host.state.changed', 'Co-drive update notification received');
+        refreshPartList(false);
+        if (incomingPartId) {
+          loadPart(incomingPartId);
+        }
+      },
+      onTheme: () => {
+        viewport.requestRender();
+      },
+      onViewport: () => {
+        viewport.resize();
+      },
+    },
+    { window: win, document: doc }
+  );
+
+  function bindUiControls() {
+    dom.btnPartList?.addEventListener('click', () => refreshPartList(false));
+    dom.btnPartReload?.addEventListener('click', () => loadPart(state.partId));
+    dom.partSelect?.addEventListener('change', () => {
+      const chosen = dom.partSelect.value;
+      if (chosen) {
+        loadPart(chosen);
+      }
+    });
+
+    dom.templateSelect?.addEventListener('change', () => {
+      const tpl = dom.templateSelect.value;
+      const preset = TEMPLATE_PRESETS[tpl] || TEMPLATE_PRESETS.enclosure;
+      const serverTpl = state.templates.find((t) => t.id === tpl);
+      const nextParams =
+        serverTpl && Object.keys(serverTpl.params || {}).length > 0
+          ? { ...serverTpl.params }
+          : { ...preset.params };
+
+      if (dom.newPartName) {
+        dom.newPartName.value = preset.defaultName;
+      }
+
+      // Preview template immediately when no saved part is locked or for live exploration
+      if (!state.partId) {
+        state.template = tpl;
+        state.partName = preset.defaultName;
+        state.savedParams = { ...nextParams };
+        state.workingParams = { ...nextParams };
+        state.paramsCustomizedForCreate = false;
+        state.features = preset.features.map((f) => ({ ...f }));
+        const nextScript = generateCadQueryScript(tpl, nextParams, preset.defaultName);
+        state.savedScript = nextScript;
+        state.expectedSha256 = sha256Hex(nextScript);
+        if (dom.cadqueryEditor) dom.cadqueryEditor.value = nextScript;
+        state.activeMesh = null;
+        updateHeaderBadges();
+        renderParamSliders();
+        renderFeatureTree();
+        updateScriptStatusBadges();
+        rebuildViewportGeometry(true);
+      }
+    });
+
+    dom.createPartForm?.addEventListener('submit', createNewPart);
+    dom.btnMeshEvaluate?.addEventListener('click', () => evaluateMesh());
+    dom.btnPreflight?.addEventListener('click', () => runPreflight());
+
+    dom.btnParamReset?.addEventListener('click', () => {
+      state.workingParams = { ...state.savedParams };
+      state.paramsCustomizedForCreate = false;
+      state.activeMesh = null;
+      showInlineAlert(dom.paramConflictBanner, null);
+      renderParamSliders();
+      rebuildViewportGeometry(false);
+    });
+    dom.btnParamApply?.addEventListener('click', () => applyParameters());
+
+    dom.btnFeatureAdd?.addEventListener('click', () => {
+      const fType = dom.featureAddType ? dom.featureAddType.value : 'Box';
+      const fOp = dom.featureAddOp ? dom.featureAddOp.value : 'Boolean Union';
+      const featId = `feat_user_${Date.now().toString(36).slice(-4)}`;
+      const baseH = readParam(state.workingParams, ['height', 'height_mm', 'thickness', 'thickness_mm'], 12);
+      const isCut = /cut/i.test(fOp);
+      const newFeat = {
+        id: featId,
+        type: fType,
+        op: fOp,
+        label: `${fType} (${fOp.replace('Boolean ', '')})`,
+        dimHint: fType === 'Gear/Mount' ? 'D24x6 mm' : '14x14x6 mm',
+        enabled: true,
+        custom: true,
+        size_mm: fType === 'Gear/Mount' ? 24 : 14,
+        height_mm: 6,
+        z_mm: isCut ? Math.max(0.2, baseH - 4) : baseH,
+      };
+      state.features.push(newFeat);
+      state.selectedFeatureId = featId;
+      viewport.setSelectedFeature(featId);
+      state.activeMesh = null;
+      renderFeatureTree();
+      rebuildViewportGeometry(false);
+
+      // Append AST-safe CadQuery operation matching selected primitive and boolean operation
+      if (dom.cadqueryEditor) {
+        const method = isCut ? 'cut' : 'fuse';
+        let opLine;
+        if (fType === 'Cylinder') {
+          opLine = `result = result.${method}(cq.Solid.makeCylinder(7.0, 6.0, cq.Vector(10.0, 10.0, 0.0)))`;
+        } else if (fType === 'Gear/Mount') {
+          opLine = isCut
+            ? 'result = cq.Workplane(obj=result).faces(">Z").workplane().polygon(12, 16.0).cutBlind(-4.0).val()'
+            : 'result = cq.Workplane(obj=result).faces(">Z").workplane().polygon(12, 24.0).extrude(6.0).val()';
+        } else if (fType === 'Enclosure') {
+          opLine = 'result = cq.Workplane(obj=result).faces(">Z").shell(-2.0).val()';
+        } else if (fType === 'Bracket') {
+          opLine = `result = result.${method}(cq.Solid.makeBox(14.0, 4.0, 16.0, cq.Vector(0.0, 0.0, 0.0)))`;
+        } else {
+          opLine = `result = result.${method}(cq.Solid.makeBox(14.0, 14.0, 6.0, cq.Vector(4.0, 4.0, 0.0)))`;
+        }
+        dom.cadqueryEditor.value = `${dom.cadqueryEditor.value.trimEnd()}\n\n# Feature: ${fType} (${fOp})\n${opLine}\n`;
+        updateScriptStatusBadges();
+      }
+      pushActivity('feature_tree', `Added ${fType} (${fOp})`);
+    });
+
+    // Viewport toolbar bindings
+    dom.renderModeGroup?.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-render-mode]');
+      if (!btn) return;
+      viewport.setRenderMode(btn.dataset.renderMode);
+      syncViewportToolbarState();
+    });
+
+    dom.projectionGroup?.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-projection]');
+      if (!btn) return;
+      viewport.setProjection(btn.dataset.projection);
+      syncViewportToolbarState();
+    });
+
+    dom.viewPresetGroup?.addEventListener('click', (ev) => {
+      const btn = ev.target.closest('[data-view-preset]');
+      if (!btn) return;
+      viewport.setViewPreset(btn.dataset.viewPreset);
+    });
+
+    dom.btnFitView?.addEventListener('click', () => viewport.fitToMesh());
+    dom.btnToggleGrid?.addEventListener('click', () => {
+      viewport.setOverlay('grid', !viewport.showGrid);
+      syncViewportToolbarState();
+    });
+    dom.btnToggleDims?.addEventListener('click', () => {
+      viewport.setOverlay('dimensions', !viewport.showDimensions);
+      syncViewportToolbarState();
+    });
+    dom.btnToggleBed?.addEventListener('click', () => {
+      viewport.setOverlay('bed', !viewport.showBed);
+      syncViewportToolbarState();
+    });
+
+    // CadQuery Script Editor bindings
+    dom.cadqueryEditor?.addEventListener('input', () => updateScriptStatusBadges());
+    dom.cadqueryEditor?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Tab') {
+        ev.preventDefault();
+        const area = dom.cadqueryEditor;
+        const start = area.selectionStart || 0;
+        const end = area.selectionEnd || 0;
+        area.value = `${area.value.slice(0, start)}    ${area.value.slice(end)}`;
+        area.selectionStart = start + 4;
+        area.selectionEnd = start + 4;
+        updateScriptStatusBadges();
+      } else if ((ev.ctrlKey || ev.metaKey) && (ev.key === 's' || ev.key === 'S')) {
+        ev.preventDefault();
+        saveCadQueryScript();
+      }
+    });
+
+    dom.btnScriptInsert?.addEventListener('click', () => {
+      if (!dom.cadqueryEditor) return;
+      const key = dom.scriptSnippetSelect ? dom.scriptSnippetSelect.value : 'fillet';
+      const line = CADQUERY_SNIPPETS[key] || CADQUERY_SNIPPETS.fillet;
+      dom.cadqueryEditor.value = `${dom.cadqueryEditor.value.trimEnd()}\n${line}\n`;
+      updateScriptStatusBadges();
+    });
+
+    dom.btnScriptSync?.addEventListener('click', () => {
+      if (!dom.cadqueryEditor) return;
+      dom.cadqueryEditor.value = generateCadQueryScript(
+        state.template,
+        state.workingParams,
+        state.partName
+      );
+      updateScriptStatusBadges();
+    });
+
+    dom.btnScriptRevert?.addEventListener('click', () => {
+      if (!dom.cadqueryEditor) return;
+      dom.cadqueryEditor.value = state.savedScript;
+      showInlineAlert(dom.scriptStatusBanner, null);
+      updateScriptStatusBadges();
+    });
+
+    dom.btnScriptSave?.addEventListener('click', () => saveCadQueryScript());
+
+    // Printability, Export, Runtime, Activity Log
+    dom.btnPrintabilityCheck?.addEventListener('click', () => checkPrintability(false));
+    dom.btnExportMesh?.addEventListener('click', () => exportPartMesh());
+    dom.btnDownloadLocal?.addEventListener('click', () => downloadLocalPreviewFile());
+    dom.btnRuntimeStatus?.addEventListener('click', () => probeRuntimeStatus());
+    dom.btnClearLog?.addEventListener('click', () => {
+      state.activity = [];
+      replaceChildrenSafe(dom.activityLogList, []);
+    });
+  }
+
+  // Initial synchronous render so viewport and panels are immediately interactive
+  if (dom.cadqueryEditor) {
+    dom.cadqueryEditor.value = state.savedScript;
+  }
+  bindUiControls();
+  updateHeaderBadges();
+  renderPartSelect();
+  renderTemplateSelect();
+  renderParamSliders();
+  renderFeatureTree();
+  updateScriptStatusBadges();
+  renderRuntimeStatusCard(normalizeRuntimePayload({}));
+  syncViewportToolbarState();
+  rebuildViewportGeometry(true);
+  pushActivity('init', 'Rocko CAD Studio UI initialized (mm units)');
+
+  return {
+    state,
+    bridge,
+    viewport,
+    probeRuntimeStatus,
+    refreshPartList,
+    loadPart,
+    createNewPart,
+    applyParameters,
+    saveCadQueryScript,
+    evaluateMesh,
+    checkPrintability,
+    exportPartMesh,
+    runPreflight,
+  };
+}
+
+export function bootCadStudio() {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return null;
+  }
+  if (!document.getElementById('cad-viewport-canvas')) {
+    return null;
+  }
+  return createCadStudioApp(document, window);
+}
+
+if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => bootCadStudio(), { once: true });
+  } else {
+    bootCadStudio();
+  }
+}

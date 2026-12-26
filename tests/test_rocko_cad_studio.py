@@ -1,0 +1,221 @@
+"""Standard-library contract and workflow tests for Rocko CAD Studio."""
+
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+import warnings
+
+APP = Path(__file__).resolve().parents[1]
+SRC = APP / "src"
+sys.path.insert(0, str(SRC))
+spec = importlib.util.spec_from_file_location("rocko_cad_studio_main", SRC / "main.py")
+cad = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cad)
+
+
+class CadStudioTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.context = {"data_dir": self.temp.name, "workspace_root": self.temp.name}
+
+    def call_tool(self, tool, arguments=None, context=None):
+        result = cad.invoke(tool, {} if arguments is None else arguments,
+                            self.context if context is None else context)
+        self.assertIsInstance(result, dict)
+        self.assertIn("ok", result)
+        self.assertLess(len(json.dumps(result, ensure_ascii=False).encode("utf-8")), 36_000)
+        return result
+
+    def create(self, template="spacer_ring", **kwargs):
+        result = self.call_tool("part_create", {"template": template, **kwargs})
+        self.assertTrue(result["ok"], result)
+        return result["part"]
+
+    def test_manifest_and_ten_tool_contract(self):
+        manifest = json.loads((APP / "rocko-app.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["app_id"], "rocko-cad-studio")
+        self.assertEqual(manifest["tier"], 2)
+        self.assertTrue(manifest["isolate_from_shared"])
+        self.assertEqual(manifest["uses_rocko_components"], [])
+        self.assertEqual(manifest["python"]["requirements"], [])
+        self.assertFalse(manifest["python"]["allow_source_builds"])
+        names = {tool["name"] for tool in manifest["tools"]}
+        self.assertEqual(names, set(cad.TOOLS))
+        self.assertEqual(len(names), 10)
+        unsupported = {"minLength", "maxLength", "minItems", "maxItems", "pattern"}
+
+        def inspect_schema(value):
+            if isinstance(value, dict):
+                self.assertTrue(value.get("additionalProperties") is False
+                                if value.get("type") == "object" and "properties" in value else True, value)
+                self.assertFalse(unsupported.intersection(value))
+                for child in value.values():
+                    inspect_schema(child)
+            elif isinstance(value, list):
+                for child in value:
+                    inspect_schema(child)
+
+        inspect_schema(manifest)
+
+    def test_templates_create_get_and_list(self):
+        listed = self.call_tool("part_list")
+        self.assertTrue(listed["ok"], listed)
+        self.assertEqual({row["template"] for row in listed["templates"]},
+                         {"enclosure", "l_bracket", "mounting_plate", "spacer_ring"})
+        part = self.create(params={"outer_diameter": 24, "inner_diameter": 8, "height": 5})
+        self.assertEqual(part["revision"], 1)
+        self.assertEqual(part["template"], "spacer_ring")
+        loaded = self.call_tool("part_get", {"part_id": part["part_id"]})
+        self.assertTrue(loaded["ok"], loaded)
+        self.assertEqual(loaded["part"]["revision"], 1)
+        self.assertTrue(loaded["part"]["feature_tree"])
+        self.assertTrue(loaded["part"]["mesh_stats"]["face_count"] > 0)
+        self.assertTrue(any(row["part_id"] == part["part_id"] for row in
+                            self.call_tool("part_list")["parts"]))
+
+    def test_template_parameters_and_invalid_inputs(self):
+        for template in ("enclosure", "l_bracket", "mounting_plate", "spacer_ring"):
+            with self.subTest(template=template):
+                self.assertTrue(self.call_tool("part_create", {"template": template})["ok"])
+        for arguments in ({}, {"template": "unknown"}, {"template": "spacer_ring", "extra": 1},
+                          {"template": "spacer_ring", "params": {"width": -1}},
+                          {"template": "spacer_ring", "params": {"unknown": 3}}):
+            result = self.call_tool("part_create", arguments)
+            self.assertFalse(result["ok"], result)
+            self.assertIsInstance(result["status"], int)
+            self.assertIn("error", result)
+
+    def test_revision_updates_and_conflicts(self):
+        part = self.create()
+        updated = self.call_tool("param_update", {"part_id": part["part_id"],
+            "params": {"height": 7}, "expected_revision": 1})
+        self.assertTrue(updated["ok"], updated)
+        self.assertEqual(updated["revision"], 2)
+        conflict = self.call_tool("param_update", {"part_id": part["part_id"],
+            "params": {"height": 9}, "expected_revision": 1})
+        self.assertFalse(conflict["ok"])
+        self.assertEqual(conflict["status"], 409)
+        self.assertEqual(conflict["error"]["current_revision"], 2)
+
+    def test_script_save_hash_lock_and_ast_rejection(self):
+        part = self.create()
+        source = "import cadquery as cq\nresult = cq.Workplane('XY').box(2, 3, 4)\n"
+        saved = self.call_tool("script_save", {"part_id": part["part_id"], "script": source,
+            "expected_sha256": part["script_sha256"], "expected_revision": 1})
+        self.assertTrue(saved["ok"], saved)
+        expected = hashlib.sha256(source.encode()).hexdigest()
+        self.assertEqual(saved["script_sha256"], expected)
+        self.assertEqual(saved["revision"], 2)
+        stale = self.call_tool("script_save", {"part_id": part["part_id"], "script": source,
+            "expected_sha256": part["script_sha256"], "expected_revision": 1})
+        self.assertEqual(stale["status"], 409)
+        unsafe = self.call_tool("script_save", {"part_id": part["part_id"],
+            "script": "import os\nos.system('whoami')\n",
+            "expected_sha256": expected, "expected_revision": 2})
+        self.assertFalse(unsafe["ok"])
+        self.assertNotEqual(unsafe["error"]["code"], "database_error")
+
+    def test_mesh_and_printability(self):
+        part = self.create("mounting_plate")
+        result = self.call_tool("mesh_evaluate", {"part_id": part["part_id"]})
+        self.assertTrue(result["ok"], result)
+        stats = result["mesh_stats"]
+        self.assertGreater(stats["face_count"], 0)
+        self.assertGreater(stats["volume_cm3"], 0)
+        self.assertIn("bounding_box_mm", stats)
+        printable = self.call_tool("printability_check", {"part_id": part["part_id"]})
+        self.assertTrue(printable["ok"], printable)
+        self.assertIn("bed_fit", printable["checks"])
+        self.assertGreaterEqual(printable["estimated_pla_grams"], 0)
+        bad_bed = self.call_tool("printability_check", {"part_id": part["part_id"], "bed_mm": [1, 1, 1]})
+        self.assertTrue(bad_bed["ok"], bad_bed)
+        self.assertFalse(bad_bed["fits_bed"])
+
+    def test_export_formats_receipts_and_containment(self):
+        part = self.create()
+        receipts = {}
+        for format_name, suffix in (("stl", ".stl"), ("obj", ".obj")):
+            result = self.call_tool("export_mesh", {"part_id": part["part_id"],
+                "format": format_name, "output_dir": self.temp.name, "filename": format_name})
+            self.assertTrue(result["ok"], result)
+            path = Path(result["path"])
+            self.assertEqual(path.suffix, suffix)
+            data = path.read_bytes()
+            self.assertEqual(result["sha256"], hashlib.sha256(data).hexdigest())
+            receipts[format_name] = data
+        self.assertEqual(len(receipts["stl"]), 84 + struct.unpack("<I", receipts["stl"][80:84])[0] * 50)
+        self.assertIn(b"v ", receipts["obj"])
+        denied = self.call_tool("export_mesh", {"part_id": part["part_id"],
+            "format": "obj", "output_dir": str(Path(self.temp.name) / ".." / "escape")})
+        self.assertFalse(denied["ok"])
+        self.assertEqual(denied["status"], 403)
+
+    def test_read_only_guard_and_unknown_tool(self):
+        part = self.create()
+        readonly = {"read_only": True, "data_dir": self.temp.name}
+        for tool, arguments in (("part_create", {"template": "spacer_ring"}),
+            ("param_update", {"part_id": part["part_id"], "params": {"height": 4}}),
+            ("script_save", {"part_id": part["part_id"], "script": part["script"],
+                "expected_sha256": part["script_sha256"]}),
+            ("export_mesh", {"part_id": part["part_id"], "output_dir": self.temp.name})):
+            with self.subTest(tool=tool):
+                result = self.call_tool(tool, arguments, readonly)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["status"], 403)
+        self.assertEqual(self.call_tool("not_a_tool")["status"], 404)
+
+    def test_runtime_preflight_and_isolated_database(self):
+        status = self.call_tool("runtime_status")
+        self.assertTrue(status["ok"], status)
+        self.assertEqual(Path(status["db_path"]).name, "cad_studio.sqlite3")
+        self.assertNotEqual(Path(status["db_path"]).name, "app.sqlite3")
+        self.assertEqual(status["units"], "mm")
+        self.assertTrue(self.call_tool("preflight")["ok"])
+        self.assertFalse((Path(self.temp.name) / "cad_studio.sqlite3").exists())
+        part = self.create()
+        self.assertTrue((Path(self.temp.name) / "cad_studio.sqlite3").exists())
+        self.assertFalse((Path(self.temp.name) / "app.sqlite3").exists())
+
+    def test_sqlite_connections_are_closed_without_resource_warnings(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            part = self.create("enclosure")
+            self.call_tool("part_get", {"part_id": part["part_id"]})
+            self.call_tool("param_update", {"part_id": part["part_id"], "params": {"height": 35}})
+            self.call_tool("runtime_status")
+            import gc
+            gc.collect()
+        self.assertEqual([str(item.message) for item in caught
+                          if issubclass(item.category, ResourceWarning)], [])
+
+    def test_source_and_ui_host_contracts(self):
+        source = (SRC / "main.py").read_text(encoding="utf-8")
+        self.assertIn("def invoke(tool: str, arguments: dict, context: dict | None = None) -> dict:", source)
+        bridge = (APP / "ui" / "bridge.js").read_text(encoding="utf-8")
+        app_js = (APP / "ui" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("arguments", bridge)
+        self.assertNotIn("innerHTML", bridge)
+        self.assertNotIn("new Function", bridge)
+        self.assertNotIn("eval(", bridge)
+        self.assertNotIn("fetch(", bridge)
+        self.assertIn(".filter(Boolean)", app_js)
+        self.assertIn("replaceChildren", app_js)
+        for path in (APP / "ui").iterdir():
+            if path.is_file() and path.suffix == ".js":
+                text = path.read_text(encoding="utf-8")
+                self.assertNotIn("innerHTML", text)
+                self.assertNotIn("eval(", text)
+                self.assertNotIn("new Function", text)
+                self.assertNotIn("fetch(", text)
+                self.assertNotRegex(text, r"https?://")
+
+
+if __name__ == "__main__":
+    unittest.main()
