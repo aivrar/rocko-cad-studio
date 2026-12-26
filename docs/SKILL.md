@@ -21,3 +21,9 @@ Every call should pass only fields declared by that tool's schema. On failure, i
 ## Collaboration notes
 
 Assign one owner per part edit at a time. Agents can independently review dimensions, script safety, mesh summaries, and export receipts, but should not claim a write succeeded without its `ok: true` result. Record units as millimeters, avoid overwriting another collaborator's work, and hand off the exact part ID and current revision.
+
+## OpenSCAD export
+
+Call `openscad_plan` with a saved `part_id`, optional `expected_revision`, and `format` set to `stl` (default) or `3mf`. The tool writes a parameterized `.scad` file using the same output directory and filename rules as mesh export. The receipt identifies the source file. Review its contents and the returned `command` argument list before manually running it with a trusted local OpenSCAD installation. Planning works offline even when OpenSCAD is absent.
+
+`runtime_status.backends.openscad` reports PATH detection. OpenSCAD (openscad/openscad) is GPL-2.0-or-later + CGAL — user-installed external CLI. CAD Studio bundles no GPL code and never installs or launches the binary.

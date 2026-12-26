@@ -9,6 +9,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import warnings
 
 APP = Path(__file__).resolve().parents[1]
@@ -38,7 +39,7 @@ class CadStudioTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         return result["part"]
 
-    def test_manifest_and_ten_tool_contract(self):
+    def test_manifest_and_tool_contract(self):
         manifest = json.loads((APP / "rocko-app.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["app_id"], "rocko-cad-studio")
         self.assertEqual(manifest["tier"], 2)
@@ -48,7 +49,8 @@ class CadStudioTests(unittest.TestCase):
         self.assertFalse(manifest["python"]["allow_source_builds"])
         names = {tool["name"] for tool in manifest["tools"]}
         self.assertEqual(names, set(cad.TOOLS))
-        self.assertEqual(len(names), 10)
+        self.assertEqual(len(names), 11)
+        self.assertEqual(manifest["version"], "0.2.0")
         unsupported = {"minLength", "maxLength", "minItems", "maxItems", "pattern"}
 
         def inspect_schema(value):
@@ -182,6 +184,41 @@ class CadStudioTests(unittest.TestCase):
         part = self.create()
         self.assertTrue((Path(self.temp.name) / "cad_studio.sqlite3").exists())
         self.assertFalse((Path(self.temp.name) / "app.sqlite3").exists())
+
+    def test_openscad_detection(self):
+        for binary in (None, "/local/bin/openscad"):
+            with patch.object(cad.shutil, "which", side_effect=lambda name: binary if name == "openscad" else None):
+                status = self.call_tool("runtime_status")
+            self.assertEqual(status["backends"]["openscad"], bool(binary))
+            self.assertTrue(status["openscad"]["opt_in_required"])
+            self.assertEqual(status["openscad"]["license"], "GPL-2.0-or-later + CGAL — user-installed external CLI")
+
+    def test_openscad_plans(self):
+        for template in cad.TEMPLATE_NAMES:
+            part = self.create(template)
+            for fmt in ("3mf", "stl"):
+                args = dict(part_id=part["part_id"], format=fmt, expected_revision=1)
+                plan = self.call_tool("openscad_plan", args)
+                self.assertTrue(plan["ok"], plan)
+                path = Path(plan["path"])
+                self.assertEqual(path.suffix, ".scad")
+                self.assertEqual(plan["command"], ["openscad", "-o", str(path.with_suffix("." + fmt)), str(path)])
+                self.assertFalse(path.with_suffix("." + fmt).exists())
+                self.assertEqual(plan["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+                for key in part["params"]:
+                    self.assertIn(key + " = ", path.read_text())
+                self.assertEqual(plan, self.call_tool("openscad_plan", args))
+
+    def test_openscad_plan_guards(self):
+        args = dict(part_id=self.create()["part_id"], filename="demo", output_dir=self.temp.name)
+        self.assertFalse(self.call_tool("openscad_plan", args, dict(self.context, read_only=True))["ok"])
+        for changes in (dict(filename="../demo"), dict(output_dir="../outside"), dict(format="svg"),
+                        dict(expected_revision=2)):
+            self.assertFalse(self.call_tool("openscad_plan", dict(args, **changes))["ok"])
+        target = Path(self.temp.name) / "demo.stl"
+        target.symlink_to("/outside")
+        self.assertFalse(self.call_tool("openscad_plan", args)["ok"])
+        self.assertFalse(target.with_suffix(".scad").exists())
 
     def test_sqlite_connections_are_closed_without_resource_warnings(self):
         with warnings.catch_warnings(record=True) as caught:

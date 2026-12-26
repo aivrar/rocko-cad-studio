@@ -23,11 +23,11 @@ import storage
 from storage import CadError
 
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DB_PATH = SRC_ROOT.parent / "data" / storage.DB_NAME
 RESPONSE_LIMIT = 35_800
 SCRIPT_LIMIT = 8_192
-WRITE_TOOLS = {"part_create", "param_update", "script_save", "export_mesh"}
+WRITE_TOOLS = {"part_create", "param_update", "script_save", "export_mesh", "openscad_plan"}
 OPTIONAL_ENGINES = ("cadquery", "manifold3d", "trimesh")
 TEMPLATE_NAMES = {
     "enclosure": "Enclosure", "l_bracket": "L-Bracket",
@@ -54,6 +54,7 @@ def backend_status():
         except (ImportError, ValueError):
             status[name] = False
     status["freecadcmd"] = bool(shutil.which("freecadcmd") or shutil.which("FreeCADCmd"))
+    status["openscad"] = bool(shutil.which("openscad"))
     return status
 
 
@@ -327,6 +328,12 @@ def export_mesh(args, context):
                 units="mm")
 
 
+def openscad_plan(args, context):
+    part = load_part(args, context)
+    check_revision(part, args)
+    return exports.openscad_plan(part, args, part_path(context).parent, context.get("workspace_root"))
+
+
 def preflight(args, context):
     result = dict(backends=backend_status(), units="mm", ready=True, warnings=[])
     if "part_id" in args:
@@ -343,14 +350,16 @@ def runtime_status(args, context):
         initialized = connection is not None
         health = connection.execute("PRAGMA quick_check(1)").fetchone()[0] if initialized else "ok"
     return dict(version=VERSION, units="mm", db_path=str(path), db_health=health,
-                db_initialized=initialized, backends=backend_status())
+                db_initialized=initialized, backends=backend_status(),
+                openscad=dict(repository="openscad/openscad", license=exports.OPENSCAD_LICENSE,
+                              opt_in_required=True))
 
 
 TOOLS = {
     "part_list": part_list, "part_create": part_create, "part_get": part_get,
     "param_update": param_update, "script_save": script_save, "mesh_evaluate": mesh_evaluate,
     "printability_check": printability_check, "export_mesh": export_mesh,
-    "preflight": preflight, "runtime_status": runtime_status,
+    "openscad_plan": openscad_plan, "preflight": preflight, "runtime_status": runtime_status,
 }
 
 

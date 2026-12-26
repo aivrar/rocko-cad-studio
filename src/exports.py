@@ -10,7 +10,7 @@ import stat
 import struct
 from uuid import uuid4
 
-from mesh import face_normal
+from mesh import face_normal, parameters
 from storage import CadError, absolute_path, clean_path
 
 
@@ -119,3 +119,49 @@ def write_export(path, root, data, *, create_root=False):
                 pass
     return dict(path=str(path), filename=path.name, size_bytes=len(data),
                 sha256=hashlib.sha256(data).hexdigest())
+
+
+OPENSCAD_LICENSE = "GPL-2.0-or-later + CGAL — user-installed external CLI"
+
+_SCAD_SOLIDS = {
+    "spacer_ring": """difference() {
+    cylinder(d=outer_diameter, h=height);
+    translate([0, 0, -eps]) cylinder(d=inner_diameter, h=height + 2*eps);
+}""",
+    "enclosure": """difference() {
+    cube([width, depth, height]);
+    translate([wall_thickness, wall_thickness, wall_thickness])
+        cube([width - 2*wall_thickness, depth - 2*wall_thickness, height - wall_thickness + eps]);
+}""",
+    "l_bracket": """union() {
+    cube([width, depth, thickness]);
+    cube([width, thickness, height]);
+}""",
+    "mounting_plate": """difference() {
+    if (fillet_radius > 0)
+        hull()
+            for (x = [fillet_radius, width - fillet_radius], y = [fillet_radius, depth - fillet_radius])
+                translate([x, y, 0]) cylinder(r=fillet_radius, h=thickness);
+    else cube([width, depth, thickness]);
+    for (x = [width/4, 3*width/4], y = [depth/4, 3*depth/4])
+        translate([x, y, -eps]) cylinder(d=hole_diameter, h=thickness + 2*eps);
+}""",
+}
+
+
+def openscad_plan(part, args, data_dir, workspace_root):
+    template = part["template"]
+    values = parameters(template, part["params"])
+    lines = ["// Dimensions in millimeters", "$fn = 64;", "eps = 0.001;"]
+    lines.extend(f"{key} = {value};" for key, value in values.items())
+    script = ("\n".join([*lines, "", _SCAD_SOLIDS[template], ""])).encode("ascii")
+    name = args.get("filename", part["part_id"])
+    path, root = destination(args.get("output_dir"), name, ".scad", data_dir, workspace_root)
+    fmt = args.get("format", "stl")
+    output, _ = destination(str(path.parent), path.stem, "." + fmt, data_dir, workspace_root)
+    if output.resolve() != output or (output.exists() and
+            (not output.is_file() or output.stat().st_nlink != 1)):
+        raise CadError(403, "path_forbidden", "Use a regular local export target.")
+    receipt = write_export(path, root, script, create_root=root == data_dir)
+    return dict(receipt, part_id=part["part_id"], revision=part["revision"], units="mm",
+                format=fmt, license=OPENSCAD_LICENSE, command=["openscad", "-o", str(output), str(path)])
