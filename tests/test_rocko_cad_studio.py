@@ -53,18 +53,22 @@ class CadStudioTests(unittest.TestCase):
         self.assertEqual(manifest["version"], "0.2.0")
         unsupported = {"minLength", "maxLength", "minItems", "maxItems", "pattern"}
 
-        def inspect_schema(value):
+        def inspect_schema(value, *, allow_open=False, depth=0):
             if isinstance(value, dict):
-                self.assertTrue(value.get("additionalProperties") is False
-                                if value.get("type") == "object" and "properties" in value else True, value)
+                if value.get("type") == "object" and "properties" in value:
+                    if allow_open and depth > 0:
+                        self.assertIsInstance(value.get("additionalProperties"), bool, value)
+                    else:
+                        self.assertIs(value.get("additionalProperties"), False, value)
                 self.assertFalse(unsupported.intersection(value))
-                for child in value.values():
-                    inspect_schema(child)
-            elif isinstance(value, list):
-                for child in value:
-                    inspect_schema(child)
+                for child in (value.get("properties") or {}).values():
+                    inspect_schema(child, allow_open=allow_open, depth=depth + 1)
+                if "items" in value:
+                    inspect_schema(value["items"], allow_open=allow_open, depth=depth + 1)
 
-        inspect_schema(manifest)
+        for tool in manifest["tools"]:
+            inspect_schema(tool["input_schema"], allow_open=False, depth=0)
+            inspect_schema(tool["output_schema"], allow_open=True, depth=0)
 
     def test_templates_create_get_and_list(self):
         listed = self.call_tool("part_list")

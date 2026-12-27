@@ -90,7 +90,7 @@
             "items": {
               "type": "object",
               "properties": {},
-              "additionalProperties": false
+              "additionalProperties": true
             }
           },
           "templates": {
@@ -98,7 +98,7 @@
             "items": {
               "type": "object",
               "properties": {},
-              "additionalProperties": false
+              "additionalProperties": true
             }
           },
           "has_more": {
@@ -515,7 +515,7 @@
           "part": {
             "type": "object",
             "properties": {},
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "part_id": {
             "type": "string"
@@ -587,7 +587,7 @@
           "part": {
             "type": "object",
             "properties": {},
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "part_id": {
             "type": "string"
@@ -1000,7 +1000,7 @@
           "part": {
             "type": "object",
             "properties": {},
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "part_id": {
             "type": "string"
@@ -1086,7 +1086,7 @@
           "part": {
             "type": "object",
             "properties": {},
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "part_id": {
             "type": "string"
@@ -1185,12 +1185,12 @@
           "bounding_box_mm": {
             "type": "object",
             "properties": {},
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "bounds_mm": {
             "type": "object",
             "properties": {},
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "volume_mm3": {
             "type": "number"
@@ -1210,12 +1210,12 @@
           "mesh": {
             "type": "object",
             "properties": {},
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "mesh_stats": {
             "type": "object",
             "properties": {},
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "geometry_omitted": {
             "type": "boolean"
@@ -1322,12 +1322,12 @@
           "bounding_box_mm": {
             "type": "object",
             "properties": {},
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "bounds_mm": {
             "type": "object",
             "properties": {},
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "volume_mm3": {
             "type": "number"
@@ -1347,7 +1347,7 @@
           "checks": {
             "type": "object",
             "properties": {},
-            "additionalProperties": false
+            "additionalProperties": true
           },
           "bed_mm": {
             "type": "array",
@@ -1596,7 +1596,7 @@
           "mesh_stats": {
             "type": "object",
             "properties": {},
-            "additionalProperties": false
+            "additionalProperties": true
           }
         },
         "required": [
