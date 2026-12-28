@@ -5,7 +5,9 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,6 +20,7 @@ sys.path.insert(0, str(SRC))
 spec = importlib.util.spec_from_file_location("rocko_cad_studio_main", SRC / "main.py")
 cad = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cad)
+import backends as cad_backends
 
 
 class CadStudioTests(unittest.TestCase):
@@ -49,13 +52,15 @@ class CadStudioTests(unittest.TestCase):
         self.assertFalse(manifest["python"]["allow_source_builds"])
         names = {tool["name"] for tool in manifest["tools"]}
         self.assertEqual(names, set(cad.TOOLS))
-        self.assertEqual(len(names), 11)
-        self.assertEqual(manifest["version"], "0.2.2")
+        self.assertEqual(len(names), 15)
+        self.assertEqual(manifest["version"], "0.3.0")
+        self.assertEqual(cad.VERSION, "0.3.0")
         unsupported = {"minLength", "maxLength", "minItems", "maxItems", "pattern"}
 
         def inspect_schema(value, *, allow_open=False, depth=0):
             if isinstance(value, dict):
                 if value.get("type") == "object" and "properties" in value:
+                    self.assertLessEqual(len(value["properties"]), 32, value)
                     if allow_open and depth > 0:
                         self.assertIsInstance(value.get("additionalProperties"), bool, value)
                     else:
@@ -311,13 +316,425 @@ class CadStudioTests(unittest.TestCase):
         self.assertIn(".filter(Boolean)", app_js)
         self.assertIn("replaceChildren", app_js)
         for path in (APP / "ui").iterdir():
-            if path.is_file() and path.suffix == ".js":
+            if path.is_file() and path.suffix in (".js", ".html", ".css"):
                 text = path.read_text(encoding="utf-8")
                 self.assertNotIn("innerHTML", text)
                 self.assertNotIn("eval(", text)
                 self.assertNotIn("new Function", text)
                 self.assertNotIn("fetch(", text)
                 self.assertNotRegex(text, r"https?://")
+        html = (APP / "ui" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("CAD Engines (1-Click Install &amp; Render)", html)
+        self.assertIn('id="engine-accept-license"', html)
+        self.assertIn('id="btn-openscad-render"', html)
+        self.assertIn('id="btn-cadquery-execute"', html)
+        self.assertIn("backend_install", app_js)
+        self.assertIn("backend_remove", app_js)
+        self.assertIn("openscad_render", app_js)
+        self.assertIn("cadquery_execute", app_js)
+
+    def test_backend_install_requires_license_and_blocks_read_only(self):
+        expected = {
+            "cadquery": ("https://github.com/CadQuery/cadquery", "Apache-2.0"),
+            "openscad": ("https://github.com/openscad/openscad", "GPL-2.0-or-later"),
+            "freecad": ("https://github.com/FreeCAD/FreeCAD", "LGPL-2.1"),
+        }
+        for backend, (repo_url, lic) in expected.items():
+            for args in ({"backend": backend}, {"backend": backend, "accept_license": False}):
+                with self.subTest(backend=backend, args=args):
+                    res = self.call_tool("backend_install", args)
+                    self.assertFalse(res["ok"])
+                    self.assertEqual(res["status"], 400)
+                    self.assertEqual(res["error"]["code"], "license_required")
+                    self.assertEqual(res["error"]["repository_url"], repo_url)
+                    self.assertEqual(res["error"]["license"], lic)
+
+        part = self.create()
+        readonly = {"read_only": True, "data_dir": self.temp.name}
+        for tool, args in (
+            ("backend_install", {"backend": "openscad", "accept_license": True}),
+            ("backend_remove", {"backend": "openscad"}),
+            ("openscad_render", {"part_id": part["part_id"], "output_format": "stl"}),
+            ("cadquery_execute", {"part_id": part["part_id"], "output_format": "stl"}),
+        ):
+            with self.subTest(readonly_tool=tool):
+                res = self.call_tool(tool, args, readonly)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["status"], 403)
+
+    def test_backend_path_containment_rejects_c_drive_traversal_and_symlinks(self):
+        for bad_dir in ("C:\\temp\\cad", "c:/cad", "/mnt/c/Users/test", f"{self.temp.name}/../escape"):
+            ctx = {"data_dir": bad_dir, "workspace_root": self.temp.name}
+            res = self.call_tool("backend_install", {"backend": "openscad", "accept_license": True}, ctx)
+            self.assertFalse(res["ok"], bad_dir)
+            self.assertEqual(res["status"], 403)
+            rem = self.call_tool("backend_remove", {"backend": "openscad"}, ctx)
+            self.assertFalse(rem["ok"], bad_dir)
+            self.assertEqual(rem["status"], 403)
+
+        runtime_dir = Path(self.temp.name) / "runtime"
+        runtime_dir.mkdir()
+        escaped = Path(self.temp.name) / "outside_target"
+        escaped.mkdir()
+        (runtime_dir / "openscad").symlink_to(escaped)
+        for tool, args in (
+            ("backend_install", {"backend": "openscad", "accept_license": True}),
+            ("backend_remove", {"backend": "openscad"}),
+            ("runtime_status", {}),
+        ):
+            res = self.call_tool(tool, args)
+            self.assertFalse(res["ok"], tool)
+            self.assertEqual(res["status"], 403)
+            self.assertEqual(res["error"]["code"], "path_forbidden")
+
+    def test_cadquery_install_isolated_venv_fallback_and_remove(self):
+        seen_envs = []
+
+        def fake_run(cmd, **kwargs):
+            seen_envs.append((cmd, kwargs.get("env", {})))
+            if "-m" in cmd and "venv" in cmd:
+                venv_path = Path(cmd[-1])
+                py = venv_path / "bin" / "python"
+                py.parent.mkdir(parents=True, exist_ok=True)
+                py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(py, 0o755)
+                (venv_path / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if "-m" in cmd and "pip" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, "Successfully installed cadquery", "")
+            if "-c" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"versions": {"cadquery": "2.5.2"}}), "")
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        with patch.object(cad_backends.subprocess, "run", side_effect=fake_run):
+            res = self.call_tool("backend_install", {"backend": "cadquery", "accept_license": True})
+
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["verified"])
+        self.assertFalse(res["fallback_used"])
+        self.assertEqual(res["license"], "Apache-2.0")
+        self.assertEqual(res["version"], "2.5.2")
+        self.assertEqual(res["packages"], ["cadquery"])
+        receipt_path = Path(self.temp.name) / "runtime" / "cadquery" / "install.json"
+        self.assertTrue(receipt_path.is_file())
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        self.assertTrue(receipt["license_accepted"])
+        self.assertEqual(receipt["version"], "2.5.2")
+
+        tmp_root = str(Path(self.temp.name) / "runtime" / ".tmp")
+        for _cmd, env in seen_envs:
+            self.assertEqual(env["TMPDIR"], tmp_root)
+            self.assertEqual(env["TEMP"], tmp_root)
+            self.assertEqual(env["TMP"], tmp_root)
+            self.assertTrue(env["PIP_CACHE_DIR"].startswith(tmp_root))
+
+        status = self.call_tool("runtime_status")
+        self.assertTrue(status["ok"], status)
+        self.assertTrue(status["backends"]["cadquery"])
+        self.assertTrue(status["engines"]["cadquery"]["ready"])
+        self.assertEqual(status["engines"]["cadquery"]["license"], "Apache-2.0")
+        self.assertEqual(status["engines"]["cadquery"]["version"], "2.5.2")
+
+        removed = self.call_tool("backend_remove", {"backend": "cadquery"})
+        self.assertTrue(removed["ok"], removed)
+        self.assertTrue(removed["removed"])
+        self.assertFalse((Path(self.temp.name) / "runtime" / "cadquery").exists())
+
+        # Now verify fallback to trimesh + manifold3d when cadquery wheel fails
+        def fake_run_fallback(cmd, **kwargs):
+            if "-m" in cmd and "venv" in cmd:
+                venv_path = Path(cmd[-1])
+                py = venv_path / "bin" / "python"
+                py.parent.mkdir(parents=True, exist_ok=True)
+                py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(py, 0o755)
+                (venv_path / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if "-m" in cmd and "pip" in cmd:
+                if "cadquery" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1, "", "No matching distribution found for cadquery")
+                return subprocess.CompletedProcess(cmd, 0, "Installed trimesh manifold3d", "")
+            if "-c" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd, 0, json.dumps({"versions": {"trimesh": "4.6.0", "manifold3d": "3.0.1"}}), ""
+                )
+            raise AssertionError(f"Unexpected cmd: {cmd}")
+
+        with patch.object(cad_backends.subprocess, "run", side_effect=fake_run_fallback):
+            fb = self.call_tool("backend_install", {"backend": "cadquery", "accept_license": True})
+        self.assertTrue(fb["ok"], fb)
+        self.assertTrue(fb["fallback_used"])
+        self.assertEqual(fb["packages"], ["trimesh", "manifold3d"])
+        st2 = self.call_tool("runtime_status")
+        self.assertTrue(st2["backends"]["trimesh"])
+        self.assertTrue(st2["backends"]["manifold3d"])
+        self.assertTrue(st2["engines"]["cadquery"]["ready"])
+
+    def _write_fake_appimage(self, path, inner_rel_path, version_output):
+        script = (
+            "#!/bin/sh\n"
+            'if [ "$1" = "--appimage-extract" ]; then\n'
+            f'  mkdir -p "squashfs-root/{Path(inner_rel_path).parent.as_posix()}"\n'
+            f'  cat > "squashfs-root/{inner_rel_path}" <<\'EOF\'\n'
+            "#!/bin/sh\n"
+            f'echo "{version_output}"\n'
+            "EOF\n"
+            f'  chmod 755 "squashfs-root/{inner_rel_path}"\n'
+            "  exit 0\n"
+            "fi\n"
+            'echo "dlopen(): error loading libfuse.so.2 - AppImages require FUSE to run" >&2\n'
+            "exit 127\n"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(script, encoding="utf-8")
+        os.chmod(path, 0o755)
+        data = path.read_bytes()
+        return len(data), hashlib.sha256(data).hexdigest()
+
+    def test_openscad_install_appimage_extract_and_which_detection(self):
+        fake_releases = [{
+            "draft": False,
+            "prerelease": False,
+            "tag_name": "openscad-2025.01",
+            "assets": [
+                {
+                    "name": "OpenSCAD-2025.01-x86_64.AppImage.zsync",
+                    "browser_download_url": "https://github.com/openscad/openscad/releases/download/v1/OpenSCAD.AppImage.zsync",
+                },
+                {
+                    "name": "OpenSCAD-2025.01-x86_64.AppImage",
+                    "browser_download_url": "https://github.com/openscad/openscad/releases/download/v1/OpenSCAD-2025.01-x86_64.AppImage",
+                },
+            ],
+        }]
+
+        def fake_download(url, dest_path, tmp_root, **kwargs):
+            return self._write_fake_appimage(dest_path, "usr/bin/openscad", "OpenSCAD version 2025.01")
+
+        with patch.object(cad.shutil, "which", return_value=None), \
+             patch.object(cad_backends, "_fetch_json", return_value=fake_releases), \
+             patch.object(cad_backends, "_download_file", side_effect=fake_download):
+            res = self.call_tool("backend_install", {"backend": "openscad", "accept_license": True})
+
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["source"], "appimage_extracted")
+        self.assertEqual(res["version"], "OpenSCAD version 2025.01")
+        self.assertEqual(res["license"], "GPL-2.0-or-later")
+        bin_link = Path(self.temp.name) / "runtime" / "openscad" / "bin" / "openscad"
+        self.assertTrue(bin_link.exists())
+        self.assertEqual(stat.S_IMODE(bin_link.resolve().stat().st_mode), 0o755)
+        self.assertTrue((Path(self.temp.name) / "runtime" / "openscad" / "install.json").is_file())
+
+        with patch.object(cad.shutil, "which", return_value=None):
+            status = self.call_tool("runtime_status")
+        self.assertTrue(status["backends"]["openscad"])
+        self.assertTrue(status["engines"]["openscad"]["ready"])
+        self.assertEqual(status["engines"]["openscad"]["path"], str(bin_link))
+        self.assertEqual(status["engines"]["openscad"]["version"], "OpenSCAD version 2025.01")
+        self.assertEqual(status["engines"]["openscad"]["license"], "GPL-2.0-or-later")
+
+        removed = self.call_tool("backend_remove", {"backend": "openscad"})
+        self.assertTrue(removed["ok"] and removed["removed"])
+        with patch.object(cad.shutil, "which", return_value=None):
+            status_after = self.call_tool("runtime_status")
+        self.assertFalse(status_after["engines"]["openscad"]["ready"])
+
+        # Also test system PATH detection shortcut for openscad
+        sys_bin = Path(self.temp.name) / "sysbin" / "openscad"
+        sys_bin.parent.mkdir(parents=True, exist_ok=True)
+        sys_bin.write_text("#!/bin/sh\necho 'OpenSCAD version 2024.09'\n", encoding="utf-8")
+        os.chmod(sys_bin, 0o755)
+        with patch.object(cad.shutil, "which", side_effect=lambda n: str(sys_bin) if n == "openscad" else None):
+            res_sys = self.call_tool("backend_install", {"backend": "openscad", "accept_license": True})
+        self.assertTrue(res_sys["ok"], res_sys)
+        self.assertEqual(res_sys["source"], "system_path")
+        self.assertEqual(res_sys["path"], str(sys_bin))
+        self.assertEqual(res_sys["version"], "OpenSCAD version 2024.09")
+
+    def test_freecad_install_github_latest_appimage_extract_and_limits(self):
+        self.assertGreaterEqual(cad_backends.MAX_DOWNLOAD_BYTES, 2 * 1024 * 1024 * 1024)
+        self.assertGreaterEqual(cad_backends.MAX_EXTRACT_BYTES, 4 * 1024 * 1024 * 1024)
+
+        release_payload = {
+            "tag_name": "26.3",
+            "assets": [
+                {
+                    "name": "FreeCAD_26.3-Linux-x86_64.AppImage.zsync",
+                    "browser_download_url": "https://github.com/FreeCAD/FreeCAD/releases/download/26.3/FreeCAD_26.3-Linux-x86_64.AppImage.zsync",
+                },
+                {
+                    "name": "FreeCAD_26.3-Linux-aarch64.AppImage",
+                    "browser_download_url": "https://github.com/FreeCAD/FreeCAD/releases/download/26.3/FreeCAD_26.3-Linux-aarch64.AppImage",
+                },
+                {
+                    "name": "FreeCAD_26.3-Linux-x86_64.AppImage",
+                    "browser_download_url": "https://github.com/FreeCAD/FreeCAD/releases/download/26.3/FreeCAD_26.3-Linux-x86_64.AppImage",
+                },
+            ],
+        }
+        chosen_name, chosen_url, tag = cad_backends.select_freecad_asset(release_payload)
+        self.assertEqual(chosen_name, "FreeCAD_26.3-Linux-x86_64.AppImage")
+        self.assertTrue(chosen_url.endswith("FreeCAD_26.3-Linux-x86_64.AppImage"))
+        self.assertEqual(tag, "26.3")
+
+        def fake_download(url, dest_path, tmp_root, **kwargs):
+            return self._write_fake_appimage(dest_path, "usr/bin/freecadcmd", "FreeCAD 26.3 Revision: 40000")
+
+        with patch.object(cad.shutil, "which", return_value=None), \
+             patch.object(cad_backends, "_fetch_json", return_value=release_payload), \
+             patch.object(cad_backends, "_download_file", side_effect=fake_download):
+            res = self.call_tool("backend_install", {"backend": "freecad", "accept_license": True})
+
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["source"], "appimage_extracted")
+        self.assertEqual(res["license"], "LGPL-2.1")
+        self.assertEqual(res["repository"], "FreeCAD/FreeCAD")
+        self.assertIn("FreeCAD 26.3", res["version"])
+        bin_fc = Path(self.temp.name) / "runtime" / "freecad" / "bin" / "freecadcmd"
+        self.assertTrue(bin_fc.exists())
+        self.assertTrue((Path(self.temp.name) / "runtime" / "freecad" / "install.json").is_file())
+
+        with patch.object(cad.shutil, "which", return_value=None):
+            status = self.call_tool("runtime_status")
+        self.assertTrue(status["backends"]["freecad"])
+        self.assertTrue(status["backends"]["freecadcmd"])
+        self.assertTrue(status["engines"]["freecad"]["ready"])
+        self.assertEqual(status["engines"]["freecad"]["license"], "LGPL-2.1")
+        self.assertEqual(status["engines"]["freecad"]["path"], str(bin_fc))
+
+        removed = self.call_tool("backend_remove", {"backend": "freecad"})
+        self.assertTrue(removed["ok"] and removed["removed"])
+
+    def test_openscad_render_live_execution_and_errors(self):
+        part = self.create("spacer_ring")
+        with patch.object(cad.shutil, "which", return_value=None):
+            missing = self.call_tool("openscad_render", {"part_id": part["part_id"], "output_format": "stl"})
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["status"], 503)
+        self.assertEqual(missing["error"]["code"], "backend_unavailable")
+
+        # Install a real fake openscad CLI inside data/runtime/openscad/bin/openscad
+        fake_openscad = Path(self.temp.name) / "runtime" / "openscad" / "bin" / "openscad"
+        fake_openscad.parent.mkdir(parents=True, exist_ok=True)
+        fake_openscad.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "-o" ]; then\n'
+            '  OUT="$2"\n'
+            '  IN="$3"\n'
+            '  if [ ! -f "$IN" ]; then echo "missing scad" >&2; exit 2; fi\n'
+            '  printf "RENDERED:%s\\n" "$(head -n 1 "$IN")" > "$OUT"\n'
+            '  echo "openscad ok"\n'
+            "  exit 0\n"
+            "fi\n"
+            "echo 'bad args' >&2\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        os.chmod(fake_openscad, 0o755)
+
+        for fmt in ("stl", "3mf", "png"):
+            with self.subTest(output_format=fmt):
+                res = self.call_tool("openscad_render", {
+                    "part_id": part["part_id"],
+                    "expected_revision": 1,
+                    "output_format": fmt,
+                })
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["returncode"], 0)
+                self.assertEqual(res["output_format"], fmt)
+                self.assertIn("openscad ok", res["stdout"])
+                out_file = Path(res["path"])
+                self.assertTrue(out_file.is_file())
+                self.assertEqual(out_file.suffix, "." + fmt)
+                self.assertEqual(out_file.parent, Path(self.temp.name) / "exports" / part["part_id"])
+                data = out_file.read_bytes()
+                self.assertEqual(res["size_bytes"], len(data))
+                self.assertEqual(res["sha256"], hashlib.sha256(data).hexdigest())
+                self.assertIn(b"Dimensions in millimeters", data)
+
+        # Reject C: drive / traversal output_dir
+        bad = self.call_tool("openscad_render", {
+            "part_id": part["part_id"],
+            "output_format": "stl",
+            "output_dir": "/mnt/c/escape",
+        })
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["status"], 403)
+
+    def test_cadquery_execute_live_in_isolated_venv(self):
+        part = self.create("spacer_ring")
+        missing = self.call_tool("cadquery_execute", {"part_id": part["part_id"], "output_format": "stl"})
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["status"], 503)
+        self.assertEqual(missing["error"]["code"], "backend_unavailable")
+
+        # Create a REAL isolated Python venv and drop a minimal pure-Python cadquery stub into its site-packages
+        venv_dir = Path(self.temp.name) / "runtime" / "cadquery" / "venv"
+        venv_dir.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [sys.executable, "-m", "venv", "--without-pip", str(venv_dir)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        site_dirs = list((venv_dir / "lib").glob("python*/site-packages"))
+        self.assertTrue(site_dirs)
+        stub_cq = site_dirs[0] / "cadquery.py"
+        stub_cq.write_text(
+            "class Vector:\n"
+            "    def __init__(self, x, y, z): self._t = (float(x), float(y), float(z))\n"
+            "    def toTuple(self): return self._t\n"
+            "class Solid:\n"
+            "    def __init__(self, tag): self.tag = tag\n"
+            "    @staticmethod\n"
+            "    def makeBox(w, d, h, o=None): return Solid(('box', w, d, h))\n"
+            "    @staticmethod\n"
+            "    def makeCylinder(r, h, o=None): return Solid(('cyl', r, h))\n"
+            "    def cut(self, other): return Solid(('cut', self.tag, other.tag))\n"
+            "    def fuse(self, other): return Solid(('fuse', self.tag, other.tag))\n"
+            "    def clean(self): return self\n"
+            "    def tessellate(self, tol=0.1, ang=0.1):\n"
+            "        return ([Vector(0,0,0), Vector(1,0,0), Vector(0,1,0)], [(0,1,2)])\n"
+            "class _Exporters:\n"
+            "    @staticmethod\n"
+            "    def export(obj, path, exportType='STL'):\n"
+            "        print('CQ_EXPORT', exportType)\n"
+            "        with open(path, 'w', encoding='ascii') as f:\n"
+            "            f.write('solid cq_' + exportType + '\\nendsolid cq\\n')\n"
+            "exporters = _Exporters()\n",
+            encoding="utf-8",
+        )
+
+        for fmt in ("stl", "obj", "step"):
+            with self.subTest(output_format=fmt):
+                res = self.call_tool("cadquery_execute", {
+                    "part_id": part["part_id"],
+                    "expected_revision": 1,
+                    "output_format": fmt,
+                })
+                self.assertTrue(res["ok"], res)
+                self.assertEqual(res["returncode"], 0)
+                self.assertEqual(res["output_format"], fmt)
+                out_file = Path(res["path"])
+                self.assertTrue(out_file.is_file())
+                self.assertEqual(out_file.suffix, "." + fmt)
+                self.assertEqual(out_file.parent, Path(self.temp.name) / "exports" / part["part_id"])
+                data = out_file.read_bytes()
+                self.assertEqual(res["size_bytes"], len(data))
+                self.assertEqual(res["sha256"], hashlib.sha256(data).hexdigest())
+                if fmt == "obj":
+                    self.assertIn(b"v 0.00000000", data)
+                    self.assertIn(b"f 1 2 3", data)
+                else:
+                    self.assertIn("CQ_EXPORT", res["stdout"])
+
+        bad = self.call_tool("cadquery_execute", {
+            "part_id": part["part_id"],
+            "output_format": "stl",
+            "output_dir": "C:\\bad\\path",
+        })
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["status"], 403)
 
 
 if __name__ == "__main__":

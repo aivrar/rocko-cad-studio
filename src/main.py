@@ -17,17 +17,21 @@ SRC_ROOT = Path(__file__).resolve().parent
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+import backends
 import exports
 import mesh
 import storage
 from storage import CadError
 
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 DB_PATH = SRC_ROOT.parent / "data" / storage.DB_NAME
 RESPONSE_LIMIT = 35_800
 SCRIPT_LIMIT = 8_192
-WRITE_TOOLS = {"part_create", "param_update", "script_save", "export_mesh", "openscad_plan"}
+WRITE_TOOLS = {
+    "part_create", "param_update", "script_save", "export_mesh", "openscad_plan",
+    "openscad_render", "cadquery_execute", "backend_install", "backend_remove",
+}
 OPTIONAL_ENGINES = ("cadquery", "manifold3d", "trimesh")
 TEMPLATE_NAMES = {
     "planetary_flange": "CNC Flanged Servo Gearbox Housing",
@@ -47,15 +51,36 @@ def sha256(script):
     return hashlib.sha256(script.encode("utf-8")).hexdigest()
 
 
-def backend_status():
+def data_root(context):
+    return backends.validate_data_dir(part_path(context).parent)
+
+
+def backend_status(data_dir=None, engines=None):
     status = {"stdlib": True}
     for name in OPTIONAL_ENGINES:
         try:
             status[name] = find_spec(name) is not None
         except (ImportError, ValueError):
             status[name] = False
-    status["freecadcmd"] = bool(shutil.which("freecadcmd") or shutil.which("FreeCADCmd"))
-    status["openscad"] = bool(shutil.which("openscad"))
+    if engines is None and data_dir is not None:
+        engines = backends.detect_all_engines(data_dir)
+    if engines is not None:
+        cq = engines["cadquery"]
+        cq_pkgs = set(cq.get("packages") or ())
+        if cq["ready"] and cq.get("cadquery_available", True):
+            status["cadquery"] = True
+        if cq["ready"] and "manifold3d" in cq_pkgs:
+            status["manifold3d"] = True
+        if cq["ready"] and "trimesh" in cq_pkgs:
+            status["trimesh"] = True
+        status["freecad"] = bool(engines["freecad"]["ready"])
+        status["freecadcmd"] = bool(engines["freecad"]["ready"])
+        status["openscad"] = bool(engines["openscad"]["ready"])
+    else:
+        fc = bool(shutil.which("freecadcmd") or shutil.which("FreeCADCmd"))
+        status["freecad"] = fc
+        status["freecadcmd"] = fc
+        status["openscad"] = bool(shutil.which("openscad"))
     return status
 
 
@@ -247,7 +272,7 @@ def mesh_evaluate(args, context):
     if backend != "stdlib":
         if context.get("read_only") is True:
             raise CadError(403, "read_only", "Use the stdlib backend for read-only mesh evaluation.")
-        if not backend_status()[backend]:
+        if not backend_status(data_root(context))[backend]:
             raise CadError(503, "backend_unavailable", f"The optional {backend} backend is unavailable.")
     part = load_part(args, context)
     evaluator = {"stdlib": mesh.tessellate, "cadquery": mesh.cadquery_mesh,
@@ -311,7 +336,7 @@ def export_mesh(args, context):
         "obj": (".obj", exports.encode_obj),
     }
     if format_name == "step":
-        if not backend_status()["cadquery"]:
+        if not backend_status(data_root(context))["cadquery"]:
             raise CadError(503, "backend_unavailable", "CadQuery is required for a STEP export plan.")
         plan = dict(schema_version=1, backend="cadquery", units="mm", format="step",
                     part_id=part["part_id"], revision=part["revision"], template=part["template"],
@@ -335,8 +360,38 @@ def openscad_plan(args, context):
     return exports.openscad_plan(part, args, part_path(context).parent, context.get("workspace_root"))
 
 
+def backend_install_tool(args, context):
+    return backends.backend_install(args, data_root(context))
+
+
+def backend_remove_tool(args, context):
+    return backends.backend_remove(args, data_root(context))
+
+
+def openscad_render_tool(args, context):
+    base_dir = data_root(context)
+    part = load_part(args, context)
+    check_revision(part, args)
+    openscad_bin = backends.resolve_openscad_binary(base_dir)
+    env, _, _ = backends.isolated_env(base_dir)
+    return exports.openscad_render(part, args, base_dir, context.get("workspace_root"), openscad_bin, env)
+
+
+def cadquery_execute_tool(args, context):
+    base_dir = data_root(context)
+    part = load_part(args, context)
+    check_revision(part, args)
+    check_script(part["script"])
+    venv_python = backends.resolve_cadquery_python(base_dir)
+    env, tmp_root, _ = backends.isolated_env(base_dir)
+    return exports.cadquery_execute(part, args, base_dir, context.get("workspace_root"), venv_python, env, tmp_root)
+
+
 def preflight(args, context):
-    result = dict(backends=backend_status(), units="mm", ready=True, warnings=[])
+    base_dir = data_root(context)
+    engines = backends.detect_all_engines(base_dir)
+    result = dict(backends=backend_status(base_dir, engines=engines), engines=engines,
+                  units="mm", ready=True, warnings=[])
     if "part_id" in args:
         part = load_part(args, context)
         stats = mesh.stats(mesh.tessellate(part["template"], part["params"]))
@@ -347,11 +402,14 @@ def preflight(args, context):
 
 def runtime_status(args, context):
     path = storage.database_path(part_path(context))
+    base_dir = backends.validate_data_dir(path.parent)
+    engines = backends.detect_all_engines(base_dir)
     with storage.database(path) as connection:
         initialized = connection is not None
         health = connection.execute("PRAGMA quick_check(1)").fetchone()[0] if initialized else "ok"
     return dict(version=VERSION, units="mm", db_path=str(path), db_health=health,
-                db_initialized=initialized, backends=backend_status(),
+                db_initialized=initialized, runtime_root=str(base_dir / "runtime"),
+                backends=backend_status(base_dir, engines=engines), engines=engines,
                 openscad=dict(repository="openscad/openscad", license=exports.OPENSCAD_LICENSE,
                               opt_in_required=True))
 
@@ -360,7 +418,9 @@ TOOLS = {
     "part_list": part_list, "part_create": part_create, "part_get": part_get,
     "param_update": param_update, "script_save": script_save, "mesh_evaluate": mesh_evaluate,
     "printability_check": printability_check, "export_mesh": export_mesh,
-    "openscad_plan": openscad_plan, "preflight": preflight, "runtime_status": runtime_status,
+    "openscad_plan": openscad_plan, "openscad_render": openscad_render_tool,
+    "cadquery_execute": cadquery_execute_tool, "backend_install": backend_install_tool,
+    "backend_remove": backend_remove_tool, "preflight": preflight, "runtime_status": runtime_status,
 }
 
 
@@ -382,8 +442,8 @@ def check_arguments(arguments, schema):
         for key, value in arguments.items():
             check_arguments(value, properties[key])
     elif schema_type == "array":
-        if len(arguments) > 3:
-            raise ValueError("Only three dimensions are supported.")
+        if len(arguments) > 16:
+            raise ValueError("Array argument exceeds supported length.")
         for value in arguments:
             check_arguments(value, schema["items"])
 

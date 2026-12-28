@@ -304,23 +304,53 @@
           </div>
         </section>
 
-        <!-- Optional Runtime Status Card (Zero Auto-Downloads) -->
+        <!-- CAD Engines (1-Click Install & Render) -->
         <section class="card" aria-labelledby="heading-runtime">
           <div class="card-header">
             <div>
-              <h2 id="heading-runtime">Optional CAD Runtimes</h2>
-              <p class="card-subtitle">Read-only probe · zero auto-downloads</p>
+              <h2 id="heading-runtime">CAD Engines (1-Click Install &amp; Render)</h2>
+              <p class="card-subtitle">Isolated data/runtime · explicit license opt-in</p>
             </div>
             <button id="btn-runtime-status" type="button" class="btn btn-xs btn-ghost">Probe</button>
           </div>
 
           <div class="runtime-meta-row">
-            <span>App: <strong id="runtime-version-val">v0.1.0</strong></span>
+            <span>App: <strong id="runtime-version-val">v0.3.0</strong></span>
             <span>DB: <strong id="runtime-db-val">cad_studio.sqlite3</strong></span>
             <span>Units: <strong id="runtime-units-val">mm</strong></span>
           </div>
 
-          <div id="runtime-backends-list" class="backends-grid"></div>
+          <label class="license-opt-in" for="engine-accept-license">
+            <input id="engine-accept-license" type="checkbox">
+            <span>I accept the upstream engine license (GPL-2.0-or-later / Apache-2.0 / LGPL-2.1) for isolated local install under <code>data/runtime</code>.</span>
+          </label>
+
+          <div id="runtime-backends-list" class="engines-stack"></div>
+
+          <div class="engine-exec-block">
+            <div class="engine-exec-row">
+              <label class="sr-only" for="openscad-render-format">OpenSCAD Output Format</label>
+              <select id="openscad-render-format" class="input-select input-sm" title="OpenSCAD output format">
+                <option value="stl">OpenSCAD STL (.stl)</option>
+                <option value="3mf">OpenSCAD 3MF (.3mf)</option>
+                <option value="png">OpenSCAD PNG (.png)</option>
+              </select>
+              <button id="btn-openscad-render" type="button" class="btn btn-xs btn-secondary">Render OpenSCAD</button>
+            </div>
+            <div class="engine-exec-row">
+              <label class="sr-only" for="cadquery-exec-format">CadQuery Output Format</label>
+              <select id="cadquery-exec-format" class="input-select input-sm" title="CadQuery output format">
+                <option value="stl">CadQuery STL (.stl)</option>
+                <option value="obj">CadQuery OBJ (.obj)</option>
+                <option value="step">CadQuery STEP (.step)</option>
+              </select>
+              <button id="btn-cadquery-execute" type="button" class="btn btn-xs btn-primary">Run CadQuery</button>
+            </div>
+          </div>
+
+          <div id="engine-output-box" class="receipt-box">
+            <span class="muted-note">Install OpenSCAD, CadQuery, or FreeCAD above, then render or execute live.</span>
+          </div>
         </section>
 
         <!-- Co-Drive Activity Log -->

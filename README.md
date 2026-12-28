@@ -2,7 +2,7 @@
 
 ![Rocko CAD Studio Hero Banner](docs/assets/hero.png)
 
-> [**App Wiki**](https://github.com/aivrar/rocko-cad-studio/wiki) · [**Releases (`v0.2.0`)**](https://github.com/aivrar/rocko-cad-studio/releases) · [**Agent Rocko Hub**](https://github.com/aivrar/AgentRocko) · [**All 11 Rocko Apps**](https://agentrocko.com/projects/#rocko-apps)
+> [**App Wiki**](https://github.com/aivrar/rocko-cad-studio/wiki) · [**Releases (`v0.3.0`)**](https://github.com/aivrar/rocko-cad-studio/releases) · [**Agent Rocko Hub**](https://github.com/aivrar/AgentRocko) · [**All 11 Rocko Apps**](https://agentrocko.com/projects/#rocko-apps)
 
 [![CI](https://github.com/aivrar/rocko-cad-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/aivrar/rocko-cad-studio/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -11,13 +11,14 @@
 
 ## Features
 
-- **Pure-stdlib parametric CAD engine** (`enclosure`, `l_bracket`, `mounting_plate`, `spacer_ring`) with exact millimeter dimensions, feature trees, and watertight tessellation.
+- **Pure-stdlib parametric CAD engine** (`planetary_flange`, `enclosure`, `l_bracket`, `mounting_plate`, `spacer_ring`) with exact millimeter dimensions, feature trees, and watertight tessellation.
 - **Interactive Canvas 3D viewport** (`ui/viewport3d.js`, zero external URLs or CDN dependencies) with wireframe/solid inspection, parameter sliders, feature tree, and live revision locking.
 - **3D printing preflight (`printability_check`)** checking build-plate fit, wall thickness, watertightness, overhangs, and estimated PLA filament weight.
-- **Safe CadQuery script editor (`script_save`)** with AST validation and SHA-256 + revision optimistic concurrency locks.
-- **Mesh export with SHA-256 receipts (`export_mesh`)** for binary `.stl`, `.obj`, and optional STEP handoff plans.
-- **Opt-in local backend detection** for `cadquery`, `manifold3d`, `trimesh`, `freecadcmd`, and `openscad`—never downloaded automatically.
-- **Isolated local SQLite state** (`cad_studio.sqlite3`) and strict path containment (rejects `C:`, path traversal, symlinks, and protected directories).
+- **Safe CadQuery script editor (`script_save`) & live execution (`cadquery_execute`)** with AST validation, SHA-256 + revision concurrency locks, and isolated `data/runtime/cadquery/venv` execution exporting `.stl`, `.obj`, or `.step`.
+- **1-click opt-in CAD engine installer (`backend_install`, `backend_remove`)** for **OpenSCAD** (`GPL-2.0-or-later`), **CadQuery** (`Apache-2.0`), and **FreeCAD** (`LGPL-2.1`) with explicit `accept_license=True` confirmation, WSL `--appimage-extract` support when FUSE is unavailable, atomic `install.json` receipts, and isolated `data/runtime/.tmp` caches (zero C: drive writes).
+- **Live OpenSCAD rendering (`openscad_render`) & offline planning (`openscad_plan`)** executing `openscad -o <output> <input.scad>` for `.stl`, `.3mf`, and `.png` artifacts.
+- **Mesh export with SHA-256 receipts (`export_mesh`)** for binary/ASCII `.stl`, `.obj`, and optional STEP handoff plans.
+- **Isolated local SQLite state** (`cad_studio.sqlite3`) and strict path containment (rejects `C:`, `/mnt/c`, path traversal, symlinks, and protected directories).
 
 ## Install in Agent Rocko
 
@@ -29,21 +30,25 @@ Open **Apps → Discover → Search GitHub** in [Agent Rocko](https://github.com
 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
-## Tool Workflow (11 Tools)
+## Tool Workflow (15 Tools)
 
 All tools are exposed through `src/main.py` as `invoke(tool, arguments, context=None)`:
 
 1. `part_list` — list saved parts and starter templates with cursor pagination.
-2. `part_create` — create a parametric part (`enclosure`, `l_bracket`, `mounting_plate`, `spacer_ring`).
+2. `part_create` — create a parametric part (`planetary_flange`, `enclosure`, `l_bracket`, `mounting_plate`, `spacer_ring`).
 3. `part_get` — load parameters, feature tree, script, mesh statistics, and revision.
 4. `param_update` — update millimeter parameters with optimistic `expected_revision` checking (`409` on conflict).
 5. `mesh_evaluate` — compute face/vertex counts, bounding box, volume (`cm³`), and bounded preview geometry.
 6. `printability_check` — verify bed fit, wall thickness, watertightness, overhangs, and PLA mass estimate.
 7. `script_save` — AST-validate and save CadQuery-style parametric source with `expected_sha256` and `expected_revision`.
 8. `export_mesh` — export `.stl` / `.obj` with SHA-256 receipts into an allowed output directory.
-9. `preflight` — inspect readiness and optional local CAD backends.
-10. `runtime_status` — report version, isolated `cad_studio.sqlite3` path, units (`mm`), and optional engines.
-11. `openscad_plan` — write a parametric `.scad` source for a saved part and return an argument list for manual STL or 3MF export. OpenSCAD (openscad/openscad) is GPL-2.0-or-later + CGAL — user-installed external CLI. No GPL code is bundled.
+9. `preflight` — inspect readiness and optional local CAD backends/engines.
+10. `runtime_status` — report version (`0.3.0`), isolated `cad_studio.sqlite3` path, units (`mm`), `backends` flags, and detailed `engines` detection (`data/runtime/<backend>` + `shutil.which`).
+11. `openscad_plan` — write a parametric `.scad` source for a saved part and return an offline argument list for STL or 3MF export.
+12. `openscad_render` — write the validated `.scad` script and run `openscad -o <output> <input.scad>` for real `.stl`, `.3mf`, or `.png` output.
+13. `cadquery_execute` — run the part's AST-validated CadQuery script inside `data/runtime/cadquery/venv` to export real `.stl`, `.obj`, or `.step` files into `data/exports/<part_id>/`.
+14. `backend_install` — opt-in 1-click installer for `cadquery` (`Apache-2.0`), `openscad` (`GPL-2.0-or-later`), and `freecad` (`LGPL-2.1`) into `data/runtime/<backend>` with mandatory `accept_license=True`, atomic `install.json` receipts, and version/import verification.
+15. `backend_remove` — cleanly remove a managed engine installation from `data/runtime/<backend>`.
 
 See [`docs/SKILL.md`](docs/SKILL.md) for full agent co-driving guidelines.
 
@@ -60,7 +65,7 @@ This app is built for [**Agent Rocko**](https://github.com/aivrar/AgentRocko) �
 | [**Rocko DAW**](https://github.com/aivrar/rocko-daw) | `v0.3.2` | AI-native multi-track DAW — Web Audio synth, piano roll, per-track FX rack, deterministic 44.1 kHz game SFX WAVs, MIDI, FluidSynth & ACE-Step 1.5 | [Wiki](https://github.com/aivrar/rocko-daw/wiki) · [Releases](https://github.com/aivrar/rocko-daw/releases) |
 | [**Rocko 3D Studio**](https://github.com/aivrar/rocko-3d-studio) | `v0.3.2` | 3D Asset Factory — 17 backends (TRELLIS.2, Ashen Core, MCP for Blender, MeshLab, Hunyuan3D-2, HY-Motion, Nerfstudio), CPU procedural OBJ/glTF, UniRig planning & Canvas 3D preview | [Wiki](https://github.com/aivrar/rocko-3d-studio/wiki) · [Releases](https://github.com/aivrar/rocko-3d-studio/releases) |
 | [**Rocko Game Studio**](https://github.com/aivrar/rocko-game-studio) | `v0.2.2` | Co-driven 2D & 3D playable game workbench (Phaser/Three.js/PlayCanvas/Gelatin 3D/Rapier/Rigby2D/PixelFX/jsfxr), live Canvas playtest, HTML5 export & Godot/Unity/Unreal/Raea bridges | [Wiki](https://github.com/aivrar/rocko-game-studio/wiki) · [Releases](https://github.com/aivrar/rocko-game-studio/releases) |
-| **Rocko CAD Studio** *(this app)* | `v0.2.2` | Code-first parametric mechanical CAD & 3D printing workbench in millimeters — 3D Canvas preview, printability checks, CadQuery scripts, opt-in OpenSCAD CLI bridge & binary STL/OBJ export | [Wiki](https://github.com/aivrar/rocko-cad-studio/wiki) · [Releases](https://github.com/aivrar/rocko-cad-studio/releases) |
+| **Rocko CAD Studio** *(this app)* | `v0.3.0` | Code-first parametric mechanical CAD & 3D printing workbench in millimeters — 3D Canvas preview, printability checks, 1-click OpenSCAD/CadQuery/FreeCAD installs & live execution, plus binary STL/OBJ/STEP export | [Wiki](https://github.com/aivrar/rocko-cad-studio/wiki) · [Releases](https://github.com/aivrar/rocko-cad-studio/releases) |
 | [**Rocko Motion Studio**](https://github.com/aivrar/rocko-motion-studio) | `v0.2.2` | Code-first 60 FPS motion graphics, explainers & launch video workbench — 7 shot recipes incl. Ashen Core 3D cinematic shot, beat-synced timeline, Brand Kits, `brag_from_repo`, external renderer handoffs & VME export | [Wiki](https://github.com/aivrar/rocko-motion-studio/wiki) · [Releases](https://github.com/aivrar/rocko-motion-studio/releases) |
 | [**Rocko Code IDE**](https://github.com/aivrar/rocko-code-ide) | `v0.1.1` | VS Code-inspired co-driven codebase workbench — live diffs, SHA-256 locking, local Git, diagnostics, bounded runner & Stage 2 OpenVSCode status | [Wiki](https://github.com/aivrar/rocko-code-ide/wiki) · [Releases](https://github.com/aivrar/rocko-code-ide/releases) |
 | [**Rocko LoRA Studio**](https://github.com/aivrar/rocko-lora-studio) | `v0.1.2` | Flux, Wan 2.1, and SDXL LoRA training studio wrapping `ostris/ai-toolkit` with captioning | [Wiki](https://github.com/aivrar/rocko-lora-studio/wiki) · [Releases](https://github.com/aivrar/rocko-lora-studio/releases) |

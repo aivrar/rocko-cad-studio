@@ -31,15 +31,27 @@ export const TOOL_NAMES = Object.freeze([
   'mesh_evaluate',
   'printability_check',
   'export_mesh',
+  'openscad_plan',
+  'openscad_render',
+  'cadquery_execute',
+  'backend_install',
+  'backend_remove',
   'preflight',
   'runtime_status',
 ]);
 
+const CAD_ENGINES_CATALOG = Object.freeze([
+  { key: 'openscad', label: 'OpenSCAD', repo: 'openscad/openscad', license: 'GPL-2.0-or-later' },
+  { key: 'cadquery', label: 'CadQuery', repo: 'CadQuery/cadquery', license: 'Apache-2.0' },
+  { key: 'freecad', label: 'FreeCAD', repo: 'FreeCAD/FreeCAD', license: 'LGPL-2.1' },
+]);
+
 const OPTIONAL_RUNTIME_BACKENDS = Object.freeze([
+  { key: 'openscad', label: 'openscad', license: 'GPL-2.0-or-later CLI / AppImage' },
   { key: 'cadquery', label: 'cadquery', license: 'Apache-2.0 B-Rep / STEP' },
+  { key: 'freecadcmd', label: 'freecadcmd', license: 'LGPL-2.1 CLI / AppImage' },
   { key: 'manifold3d', label: 'manifold3d', license: 'Apache-2.0 Boolean CSG' },
   { key: 'trimesh', label: 'trimesh', license: 'MIT Mesh Analytics' },
-  { key: 'freecadcmd', label: 'freecadcmd', license: 'External LGPL-2.1 CLI' },
 ]);
 
 const CADQUERY_SNIPPETS = Object.freeze({
@@ -611,7 +623,7 @@ export function normalizePrintabilityPayload(res, localMetrics, params, template
 
 export function normalizeRuntimePayload(res, prevInfo = null) {
   const src = isPlainObject(res) ? res : {};
-  const version = String(src.version || src.app_version || prevInfo?.version || '0.1.0');
+  const version = String(src.version || src.app_version || prevInfo?.version || '0.3.0');
   const units = String(src.units || prevInfo?.units || 'mm');
 
   let dbLabel = prevInfo?.dbLabel || 'cad_studio.sqlite3 (ok)';
@@ -636,6 +648,8 @@ export function normalizeRuntimePayload(res, prevInfo = null) {
     (isPlainObject(src.cad_backends) && src.cad_backends) ||
     src;
 
+  const enginesMap = isPlainObject(src.engines) ? src.engines : {};
+
   const backends = OPTIONAL_RUNTIME_BACKENDS.map((entry) => {
     const raw =
       backendsMap[entry.key] ??
@@ -646,7 +660,7 @@ export function normalizeRuntimePayload(res, prevInfo = null) {
     if (typeof raw === 'boolean') {
       available = raw;
     } else if (isPlainObject(raw)) {
-      available = Boolean(raw.available ?? raw.installed ?? raw.present ?? raw.ok);
+      available = Boolean(raw.available ?? raw.installed ?? raw.present ?? raw.ready ?? raw.ok);
       if (raw.version) {
         detail = `v${raw.version} · ${entry.license}`;
       }
@@ -659,12 +673,40 @@ export function normalizeRuntimePayload(res, prevInfo = null) {
     };
   });
 
+  const engines = CAD_ENGINES_CATALOG.map((spec) => {
+    const raw = isPlainObject(enginesMap[spec.key]) ? enginesMap[spec.key] : null;
+    const flagFallback =
+      spec.key === 'freecad'
+        ? Boolean(backendsMap.freecad || backendsMap.freecadcmd)
+        : Boolean(backendsMap[spec.key]);
+    const ready = raw ? Boolean(raw.ready ?? raw.installed) : flagFallback;
+    const installed = raw ? Boolean(raw.installed ?? raw.ready) : flagFallback;
+    const source = raw && typeof raw.source === 'string' ? raw.source : null;
+    const path = raw && typeof raw.path === 'string' ? raw.path : null;
+    const ver = raw && typeof raw.version === 'string' ? raw.version : null;
+    const packages = raw && Array.isArray(raw.packages) ? raw.packages.map(String) : [];
+    const fallbackUsed = raw ? Boolean(raw.fallback_used) : false;
+    return {
+      key: spec.key,
+      label: spec.label,
+      repo: (raw && typeof raw.repository === 'string' ? raw.repository : spec.repo),
+      license: (raw && typeof raw.license === 'string' ? raw.license : spec.license),
+      ready,
+      installed,
+      source,
+      path,
+      version: ver,
+      packages,
+      fallbackUsed,
+    };
+  });
+
   const exportDir =
     typeof src.export_dir === 'string'
       ? src.export_dir
       : (typeof src.output_dir === 'string' ? src.output_dir : (prevInfo?.exportDir || null));
 
-  return { version, units, dbLabel, backends, exportDir };
+  return { version, units, dbLabel, backends, engines, exportDir };
 }
 
 function validateSafeOutputPath(dirText) {
@@ -789,6 +831,12 @@ export function createCadStudioApp(doc = document, win = window) {
     runtimeDbVal: doc.getElementById('runtime-db-val'),
     runtimeUnitsVal: doc.getElementById('runtime-units-val'),
     runtimeBackendsList: doc.getElementById('runtime-backends-list'),
+    engineAcceptLicense: doc.getElementById('engine-accept-license'),
+    openscadRenderFormat: doc.getElementById('openscad-render-format'),
+    btnOpenscadRender: doc.getElementById('btn-openscad-render'),
+    cadqueryExecFormat: doc.getElementById('cadquery-exec-format'),
+    btnCadqueryExecute: doc.getElementById('btn-cadquery-execute'),
+    engineOutputBox: doc.getElementById('engine-output-box'),
 
     btnClearLog: doc.getElementById('btn-clear-log'),
     activityLogList: doc.getElementById('activity-log-list'),
@@ -821,6 +869,7 @@ export function createCadStudioApp(doc = document, win = window) {
     activeMesh: null,
     meshStatsOverride: null,
     runtimeInfo: normalizeRuntimePayload({}),
+    engineBusy: null,
     activity: [],
   };
 
@@ -1214,6 +1263,20 @@ export function createCadStudioApp(doc = document, win = window) {
     renderPrintabilityReport(report);
   }
 
+  function renderEngineOutput(lines, tone = 'info') {
+    if (!dom.engineOutputBox) return;
+    const nodes = lines.map((line, idx) =>
+      el('div', {
+        className:
+          idx === 0 && tone === 'err'
+            ? 'pill pill-err'
+            : (idx === 0 && tone === 'ok' ? 'pill pill-ok' : ''),
+        text: line,
+      })
+    );
+    replaceChildrenSafe(dom.engineOutputBox, nodes);
+  }
+
   function renderRuntimeStatusCard(info) {
     state.runtimeInfo = info;
     if (dom.runtimeVersionVal) dom.runtimeVersionVal.textContent = `v${info.version}`;
@@ -1225,19 +1288,52 @@ export function createCadStudioApp(doc = document, win = window) {
     }
 
     if (dom.runtimeBackendsList) {
-      const chips = info.backends.map((b) =>
-        el('div', { className: 'backend-chip' }, [
-          el('div', { className: 'backend-chip-head' }, [
-            el('span', { text: b.label }),
-            el('span', {
-              className: b.available ? 'pill pill-ok' : 'pill pill-muted',
-              text: b.available ? 'Ready' : 'Optional',
+      const busy = Boolean(state.engineBusy);
+      const engineList = Array.isArray(info.engines) ? info.engines : [];
+      const cards = engineList.map((eng) => {
+        const statusText =
+          state.engineBusy === eng.key
+            ? 'Working...'
+            : (eng.ready ? 'Ready' : 'Not Installed');
+        const statusClass =
+          state.engineBusy === eng.key
+            ? 'pill pill-warn'
+            : (eng.ready ? 'pill pill-ok' : 'pill pill-muted');
+        const detailParts = [`${eng.repo} · ${eng.license}`];
+        if (eng.version) detailParts.push(eng.version);
+        if (eng.packages && eng.packages.length > 0) {
+          detailParts.push(`pkgs: ${eng.packages.join(', ')}`);
+        }
+        const pathLine = eng.path ? `Path: ${eng.path}` : 'Location: data/runtime/' + eng.key;
+
+        return el('div', { className: 'engine-card', dataset: { engineKey: eng.key } }, [
+          el('div', { className: 'engine-card-head' }, [
+            el('span', { text: eng.label }),
+            el('span', { className: statusClass, text: statusText }),
+          ]),
+          el('span', { className: 'engine-card-meta', text: detailParts.join(' · ') }),
+          el('span', { className: 'engine-card-meta', text: pathLine }),
+          el('div', { className: 'engine-card-actions' }, [
+            el('button', {
+              type: 'button',
+              className: 'btn btn-xs btn-primary',
+              disabled: busy,
+              dataset: { engineInstall: eng.key },
+              text: eng.ready ? 'Reinstall' : 'Install',
+              onClick: () => installCadEngine(eng.key),
+            }),
+            el('button', {
+              type: 'button',
+              className: 'btn btn-xs btn-danger',
+              disabled: busy || !eng.installed,
+              dataset: { engineRemove: eng.key },
+              text: 'Remove',
+              onClick: () => removeCadEngine(eng.key),
             }),
           ]),
-          el('span', { className: 'backend-chip-sub', text: b.detail }),
-        ])
-      );
-      replaceChildrenSafe(dom.runtimeBackendsList, chips);
+        ]);
+      });
+      replaceChildrenSafe(dom.runtimeBackendsList, cards);
     }
   }
 
@@ -1337,6 +1433,167 @@ export function createCadStudioApp(doc = document, win = window) {
     } catch (err) {
       pushActivity('runtime_status', `Error: ${err.message}`);
       showGlobalBanner(`runtime_status failed: ${err.message}`, 'err');
+    }
+  }
+
+  async function installCadEngine(backend) {
+    const accepted = Boolean(dom.engineAcceptLicense && dom.engineAcceptLicense.checked);
+    if (isStandalonePreview()) {
+      renderEngineOutput(
+        [
+          accepted
+            ? `Standalone preview: connect to Agent Rocko host to install ${backend}.`
+            : `License confirmation required before installing ${backend}.`,
+        ],
+        accepted ? 'info' : 'err'
+      );
+      return;
+    }
+    state.engineBusy = backend;
+    renderRuntimeStatusCard(state.runtimeInfo);
+    renderEngineOutput([`Installing ${backend} into data/runtime/${backend}...`], 'info');
+    try {
+      const res = await bridge.invoke(
+        'backend_install',
+        { backend, accept_license: accepted },
+        { timeoutMs: 600000 }
+      );
+      const lines = [
+        `Installed ${res.name || backend} (${res.version || 'verified'})`,
+        `Source: ${res.source || 'managed'} · License: ${res.license || ''}`,
+        `Path: ${res.path || res.executable || ''}`,
+      ];
+      if (Array.isArray(res.packages) && res.packages.length > 0) {
+        lines.push(`Packages: ${res.packages.join(', ')}`);
+      }
+      if (res.receipt_path) {
+        lines.push(`Receipt: ${res.receipt_path}`);
+      }
+      renderEngineOutput(lines, 'ok');
+      pushActivity('backend_install', `${backend} ready (${res.version || res.source || 'ok'})`);
+      await probeRuntimeStatus();
+    } catch (err) {
+      const detail = err?.details || {};
+      const lines = [`Install ${backend} blocked (${err.code || err.status || 'error'}): ${err.message}`];
+      if (detail.repository && detail.license) {
+        lines.push(`Upstream: ${detail.repository} · License: ${detail.license}`);
+      }
+      renderEngineOutput(lines, 'err');
+      pushActivity('backend_install', `${backend} error: ${err.message}`);
+    } finally {
+      state.engineBusy = null;
+      renderRuntimeStatusCard(state.runtimeInfo);
+    }
+  }
+
+  async function removeCadEngine(backend) {
+    if (isStandalonePreview()) {
+      renderEngineOutput([`Standalone preview: connect to Agent Rocko host to remove ${backend}.`], 'info');
+      return;
+    }
+    state.engineBusy = backend;
+    renderRuntimeStatusCard(state.runtimeInfo);
+    renderEngineOutput([`Removing managed ${backend} runtime...`], 'info');
+    try {
+      const res = await bridge.invoke('backend_remove', { backend });
+      renderEngineOutput(
+        [
+          res.removed ? `Removed ${backend}` : `No managed ${backend} found`,
+          res.message || `Path: ${res.path || ''}`,
+        ],
+        'ok'
+      );
+      pushActivity('backend_remove', res.message || `Removed ${backend}`);
+      await probeRuntimeStatus();
+    } catch (err) {
+      renderEngineOutput([`Remove ${backend} failed: ${err.message}`], 'err');
+      pushActivity('backend_remove', `${backend} error: ${err.message}`);
+    } finally {
+      state.engineBusy = null;
+      renderRuntimeStatusCard(state.runtimeInfo);
+    }
+  }
+
+  async function renderWithOpenSCAD() {
+    const outputFormat = dom.openscadRenderFormat ? dom.openscadRenderFormat.value : 'stl';
+    if (isStandalonePreview()) {
+      renderEngineOutput(
+        [`Standalone preview: connect to Agent Rocko host to run openscad_render (${outputFormat}).`],
+        'info'
+      );
+      return;
+    }
+    const partId = await ensureActiveBackendPart();
+    if (!partId) return;
+    state.engineBusy = 'openscad';
+    renderRuntimeStatusCard(state.runtimeInfo);
+    renderEngineOutput([`Rendering ${partId} with OpenSCAD (${outputFormat})...`], 'info');
+    try {
+      const res = await bridge.invoke(
+        'openscad_render',
+        {
+          part_id: partId,
+          expected_revision: state.revision,
+          output_format: outputFormat,
+        },
+        { timeoutMs: 180000 }
+      );
+      const lines = [
+        `OpenSCAD rendered ${String(res.output_format || outputFormat).toUpperCase()} (exit ${res.returncode ?? 0})`,
+        `Output: ${res.path}`,
+        `Size: ${res.size_bytes} bytes · SHA-256: ${String(res.sha256 || '').slice(0, 16)}`,
+      ];
+      if (res.stderr) lines.push(`stderr: ${res.stderr.slice(0, 220)}`);
+      renderEngineOutput(lines, 'ok');
+      pushActivity('openscad_render', `Rendered ${res.filename || res.path} (${res.size_bytes} B)`);
+    } catch (err) {
+      renderEngineOutput([`OpenSCAD render failed: ${err.message}`], 'err');
+      pushActivity('openscad_render', `Error: ${err.message}`);
+    } finally {
+      state.engineBusy = null;
+      renderRuntimeStatusCard(state.runtimeInfo);
+    }
+  }
+
+  async function executeWithCadQuery() {
+    const outputFormat = dom.cadqueryExecFormat ? dom.cadqueryExecFormat.value : 'stl';
+    if (isStandalonePreview()) {
+      renderEngineOutput(
+        [`Standalone preview: connect to Agent Rocko host to run cadquery_execute (${outputFormat}).`],
+        'info'
+      );
+      return;
+    }
+    const partId = await ensureActiveBackendPart();
+    if (!partId) return;
+    state.engineBusy = 'cadquery';
+    renderRuntimeStatusCard(state.runtimeInfo);
+    renderEngineOutput([`Executing CadQuery script for ${partId} (${outputFormat})...`], 'info');
+    try {
+      const res = await bridge.invoke(
+        'cadquery_execute',
+        {
+          part_id: partId,
+          expected_revision: state.revision,
+          output_format: outputFormat,
+        },
+        { timeoutMs: 180000 }
+      );
+      const lines = [
+        `CadQuery exported ${String(res.output_format || outputFormat).toUpperCase()} (exit ${res.returncode ?? 0})`,
+        `Output: ${res.path}`,
+        `Size: ${res.size_bytes} bytes · SHA-256: ${String(res.sha256 || '').slice(0, 16)}`,
+      ];
+      if (res.stdout) lines.push(`stdout: ${res.stdout.slice(0, 220)}`);
+      if (res.stderr) lines.push(`stderr: ${res.stderr.slice(0, 220)}`);
+      renderEngineOutput(lines, 'ok');
+      pushActivity('cadquery_execute', `Exported ${res.filename || res.path} (${res.size_bytes} B)`);
+    } catch (err) {
+      renderEngineOutput([`CadQuery execute failed: ${err.message}`], 'err');
+      pushActivity('cadquery_execute', `Error: ${err.message}`);
+    } finally {
+      state.engineBusy = null;
+      renderRuntimeStatusCard(state.runtimeInfo);
     }
   }
 
@@ -2118,11 +2375,13 @@ export function createCadStudioApp(doc = document, win = window) {
 
     dom.btnScriptSave?.addEventListener('click', () => saveCadQueryScript());
 
-    // Printability, Export, Runtime, Activity Log
+    // Printability, Export, Runtime, CAD Engines, Activity Log
     dom.btnPrintabilityCheck?.addEventListener('click', () => checkPrintability(false));
     dom.btnExportMesh?.addEventListener('click', () => exportPartMesh());
     dom.btnDownloadLocal?.addEventListener('click', () => downloadLocalPreviewFile());
     dom.btnRuntimeStatus?.addEventListener('click', () => probeRuntimeStatus());
+    dom.btnOpenscadRender?.addEventListener('click', () => renderWithOpenSCAD());
+    dom.btnCadqueryExecute?.addEventListener('click', () => executeWithCadQuery());
     dom.btnClearLog?.addEventListener('click', () => {
       state.activity = [];
       replaceChildrenSafe(dom.activityLogList, []);
@@ -2159,6 +2418,10 @@ export function createCadStudioApp(doc = document, win = window) {
     checkPrintability,
     exportPartMesh,
     runPreflight,
+    installCadEngine,
+    removeCadEngine,
+    renderWithOpenSCAD,
+    executeWithCadQuery,
   };
 }
 

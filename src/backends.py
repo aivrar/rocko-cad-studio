@@ -1,0 +1,1152 @@
+"""Opt-in local CAD engine installer, manager, and runtime detector."""
+
+from datetime import datetime, timezone
+import hashlib
+from importlib.util import find_spec
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import urllib.error
+import urllib.parse
+import urllib.request
+from uuid import uuid4
+import zipfile
+
+from storage import CadError, absolute_path
+
+
+MAX_DOWNLOAD_BYTES = 3 * 1024 * 1024 * 1024  # 3 GiB (>= 2 GiB for 732 MB FreeCAD AppImage)
+MAX_EXTRACT_BYTES = 5 * 1024 * 1024 * 1024   # 5 GiB (>= 4 GiB for >1.5 GB extracted AppImage)
+DOWNLOAD_CHUNK_BYTES = 1024 * 1024           # 1 MiB streaming chunks
+OUTPUT_TEXT_LIMIT = 4000
+DEFAULT_INSTALL_TIMEOUT = 900
+
+ALLOWED_DOWNLOAD_HOSTS = frozenset({
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "files.openscad.org",
+})
+
+CADQUERY_ALLOWED_PACKAGES = ("cadquery", "trimesh", "manifold3d")
+
+BACKEND_CATALOG = {
+    "cadquery": {
+        "backend": "cadquery",
+        "name": "CadQuery",
+        "repository": "CadQuery/cadquery",
+        "repository_url": "https://github.com/CadQuery/cadquery",
+        "license": "Apache-2.0",
+        "license_url": "https://github.com/CadQuery/cadquery/blob/master/LICENSE",
+        "kind": "python_venv",
+        "default_packages": ["cadquery"],
+        "fallback_packages": ["trimesh", "manifold3d"],
+    },
+    "openscad": {
+        "backend": "openscad",
+        "name": "OpenSCAD",
+        "repository": "openscad/openscad",
+        "repository_url": "https://github.com/openscad/openscad",
+        "license": "GPL-2.0-or-later",
+        "license_url": "https://github.com/openscad/openscad/blob/master/COPYING",
+        "kind": "appimage_or_cli",
+        "releases_api_url": "https://api.github.com/repos/openscad/openscad/releases",
+        "fallback_appimage_url": "https://files.openscad.org/OpenSCAD-2021.01-x86_64.AppImage",
+        "bin_name": "openscad",
+        "which_names": ("openscad",),
+    },
+    "freecad": {
+        "backend": "freecad",
+        "name": "FreeCAD",
+        "repository": "FreeCAD/FreeCAD",
+        "repository_url": "https://github.com/FreeCAD/FreeCAD",
+        "license": "LGPL-2.1",
+        "license_url": "https://github.com/FreeCAD/FreeCAD/blob/main/LICENSE",
+        "kind": "appimage_or_cli",
+        "releases_api_url": "https://api.github.com/repos/FreeCAD/FreeCAD/releases/latest",
+        "bin_name": "freecadcmd",
+        "which_names": ("freecadcmd", "FreeCADCmd"),
+    },
+}
+
+
+def _now_iso():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def truncate_output(text, limit=OUTPUT_TEXT_LIMIT):
+    if not text:
+        return ""
+    value = str(text)
+    if len(value) <= limit:
+        return value
+    return value[: limit - 15] + "\n...[truncated]"
+
+
+def _is_c_drive_path(path_value):
+    raw = str(path_value).replace("\\", "/")
+    if len(raw) >= 2 and raw[1] == ":" and raw[0].lower() == "c":
+        return True
+    parts = Path(raw).parts
+    if tuple(part.lower() for part in parts[:3]) == ("/", "mnt", "c"):
+        return True
+    return False
+
+
+def validate_data_dir(data_dir):
+    path = absolute_path(data_dir)
+    if path.is_symlink():
+        raise CadError(403, "path_forbidden", "Data directory must not be a symlink.")
+    resolved = path.resolve()
+    if _is_c_drive_path(resolved):
+        raise CadError(403, "path_forbidden", "C: drive paths are prohibited for CAD runtime storage.")
+    return path
+
+
+def _assert_not_symlink(path, label="path"):
+    if path.is_symlink():
+        raise CadError(403, "path_forbidden", f"Symlinks are forbidden for {label}.")
+
+
+def _assert_dir_chain_safe(root, target):
+    """Ensure every directory segment from root down to target is a real directory (not a symlink)."""
+    _assert_not_symlink(root, "root directory")
+    rel = target.relative_to(root)
+    cursor = root
+    for segment in rel.parts:
+        cursor = cursor / segment
+        _assert_not_symlink(cursor, f"runtime path '{segment}'")
+
+
+def runtime_paths(data_dir, backend=None):
+    base = validate_data_dir(data_dir)
+    runtime_root = base / "runtime"
+    tmp_root = runtime_root / ".tmp"
+    _assert_dir_chain_safe(base, runtime_root)
+    _assert_dir_chain_safe(base, tmp_root)
+    if backend is None:
+        return runtime_root, tmp_root, None
+    if backend not in BACKEND_CATALOG:
+        raise CadError(400, "unknown_backend", f"Unsupported CAD backend: {backend}")
+    backend_dir = runtime_root / backend
+    _assert_dir_chain_safe(base, backend_dir)
+    if backend_dir.exists() and not backend_dir.is_dir():
+        raise CadError(403, "path_forbidden", "Backend runtime path must be a regular directory.")
+    return runtime_root, tmp_root, backend_dir
+
+
+def isolated_env(data_dir, extra=None):
+    runtime_root, tmp_root, _ = runtime_paths(data_dir)
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    subdirs = {
+        "pip_cache": tmp_root / "pip-cache",
+        "xdg_cache": tmp_root / "cache",
+        "xdg_config": tmp_root / "config",
+        "pycache": tmp_root / "pycache",
+    }
+    for subdir in subdirs.values():
+        _assert_not_symlink(subdir, subdir.name)
+        subdir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env.update({
+        "TMPDIR": str(tmp_root),
+        "TEMP": str(tmp_root),
+        "TMP": str(tmp_root),
+        "PIP_CACHE_DIR": str(subdirs["pip_cache"]),
+        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        "XDG_CACHE_HOME": str(subdirs["xdg_cache"]),
+        "XDG_CONFIG_HOME": str(subdirs["xdg_config"]),
+        "PYTHONPYCACHEPREFIX": str(subdirs["pycache"]),
+        "PYTHONNOUSERSITE": "1",
+    })
+    if extra:
+        env.update(extra)
+    return env, tmp_root, subdirs["pip_cache"]
+
+
+def _write_json_atomic(path, payload):
+    _assert_not_symlink(path.parent, "receipt directory")
+    _assert_not_symlink(path, path.name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    tmp_path = path.parent / (".install-" + uuid4().hex + ".tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        try:
+            tmp_path.unlink()
+        except FileNotFoundError:
+            pass
+    return path
+
+
+def _read_receipt(backend_dir):
+    receipt_path = backend_dir / "install.json"
+    if not receipt_path.exists() or receipt_path.is_symlink() or not receipt_path.is_file():
+        return None, None
+    try:
+        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        return (data if isinstance(data, dict) else None), receipt_path
+    except (OSError, ValueError):
+        return None, None
+
+
+def _validate_download_url(url):
+    if not isinstance(url, str) or not url:
+        raise CadError(400, "invalid_url", "Download URL must be a non-empty HTTPS URL.")
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host or parsed.username or parsed.password:
+        raise CadError(403, "unsafe_url", "Only authenticated-free HTTPS URLs on trusted hosts are allowed.")
+    if host not in ALLOWED_DOWNLOAD_HOSTS and not host.endswith((".githubusercontent.com", ".openscad.org")):
+        raise CadError(403, "unsafe_url", f"Download host '{host}' is outside the trusted CAD release hosts.")
+    return url
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_download_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def _http_opener():
+    return urllib.request.build_opener(_SafeRedirectHandler())
+
+
+def _fetch_json(url, timeout=30):
+    _validate_download_url(url)
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Rocko-CAD-Studio/0.3.0",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    opener = _http_opener()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(4 * 1024 * 1024)
+    except urllib.error.URLError as exc:
+        raise CadError(502, "download_failed", f"Failed to query release metadata from {url}: {exc}") from exc
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise CadError(502, "download_failed", f"Invalid JSON received from {url}.") from exc
+
+
+def _download_file(url, dest_path, tmp_root, timeout=DEFAULT_INSTALL_TIMEOUT, max_bytes=MAX_DOWNLOAD_BYTES):
+    _validate_download_url(url)
+    _assert_not_symlink(dest_path.parent, "download destination directory")
+    _assert_not_symlink(dest_path, dest_path.name)
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    tmp_file = tmp_root / (".dl-" + uuid4().hex + ".part")
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Rocko-CAD-Studio/0.3.0"},
+    )
+    opener = _http_opener()
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            content_length = resp.headers.get("Content-Length")
+            if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                raise CadError(
+                    413,
+                    "download_too_large",
+                    f"Release asset exceeds maximum allowed download size ({max_bytes} bytes).",
+                )
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            fd = os.open(tmp_file, flags, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                while True:
+                    chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise CadError(
+                            413,
+                            "download_too_large",
+                            f"Download exceeded maximum allowed size ({max_bytes} bytes).",
+                        )
+                    digest.update(chunk)
+                    handle.write(chunk)
+                handle.flush()
+                os.fsync(handle.fileno())
+        if total == 0:
+            raise CadError(502, "download_failed", "Downloaded release asset was empty.")
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(tmp_file), str(dest_path))
+        return total, digest.hexdigest()
+    except CadError:
+        try:
+            tmp_file.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        try:
+            tmp_file.unlink()
+        except FileNotFoundError:
+            pass
+        raise CadError(502, "download_failed", f"Failed to download {url}: {exc}") from exc
+
+
+def _safe_asset_filename(name, fallback):
+    clean = Path(str(name or "")).name
+    if not clean or not re.fullmatch(r"[A-Za-z0-9._+-]{1,160}", clean) or clean in {".", ".."}:
+        return fallback
+    return clean
+
+
+def select_freecad_asset(release_data):
+    """Select Linux x86_64 FreeCAD AppImage asset (case-insensitive, excluding .zsync)."""
+    if not isinstance(release_data, dict):
+        raise CadError(502, "release_not_found", "Unexpected GitHub release payload for FreeCAD.")
+    assets = release_data.get("assets") or []
+    tag = str(release_data.get("tag_name") or "")
+    candidates = []
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "")
+        url = str(asset.get("browser_download_url") or "")
+        low = name.lower()
+        if not url or not low.endswith(".appimage"):
+            continue
+        if any(bad in low for bad in (".zsync", ".sha256", ".asc", ".sig", ".md5")):
+            continue
+        if any(bad in low for bad in ("arm64", "aarch64", "macos", "darwin", "windows", "win64")):
+            continue
+        if not any(arch in low for arch in ("x86_64", "amd64")):
+            continue
+        score = 0
+        if low.startswith("freecad_") or low.startswith("freecad-"):
+            score += 4
+        if "linux-x86_64.appimage" in low:
+            score += 4
+        if "linux" in low:
+            score += 2
+        candidates.append((score, name, url))
+    if not candidates:
+        raise CadError(
+            502,
+            "release_not_found",
+            "No Linux x86_64 FreeCAD AppImage asset found in the latest GitHub release.",
+        )
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    _, best_name, best_url = candidates[0]
+    return _safe_asset_filename(best_name, "FreeCAD-Linux-x86_64.AppImage"), best_url, tag
+
+
+def select_openscad_asset(releases_data):
+    """Select Linux x86_64 OpenSCAD AppImage or portable archive, falling back to official AppImage."""
+    releases = releases_data if isinstance(releases_data, list) else ([releases_data] if isinstance(releases_data, dict) else [])
+    ordered = sorted(
+        (r for r in releases if isinstance(r, dict) and not r.get("draft")),
+        key=lambda r: (bool(r.get("prerelease")),),
+    )
+    for release in ordered:
+        tag = str(release.get("tag_name") or "")
+        assets = release.get("assets") or []
+        best = None
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "")
+            url = str(asset.get("browser_download_url") or "")
+            low = name.lower()
+            if not url:
+                continue
+            if any(bad in low for bad in (".zsync", ".sha256", ".asc", ".sig", ".md5", "arm64", "aarch64", "macos", "darwin", "win")):
+                continue
+            is_arch = any(arch in low for arch in ("x86_64", "amd64"))
+            if not is_arch:
+                continue
+            if low.endswith(".appimage"):
+                score = 10
+            elif low.endswith((".tar.gz", ".tar.xz", ".tar.bz2", ".zip")) and "linux" in low:
+                score = 5
+            else:
+                continue
+            if best is None or score > best[0]:
+                best = (score, _safe_asset_filename(name, "OpenSCAD-x86_64.AppImage"), url, tag)
+        if best is not None:
+            return best[1], best[2], best[3]
+    fallback_url = BACKEND_CATALOG["openscad"]["fallback_appimage_url"]
+    return "OpenSCAD-2021.01-x86_64.AppImage", fallback_url, "2021.01"
+
+
+def _safe_which(names):
+    for candidate in names:
+        found = shutil.which(candidate)
+        if not found or _is_c_drive_path(found):
+            continue
+        try:
+            resolved = Path(found).resolve()
+        except OSError:
+            continue
+        if _is_c_drive_path(resolved):
+            continue
+        return found
+    return None
+
+
+def _verify_cli_version(executable, env, cwd=None, timeout=30):
+    try:
+        proc = subprocess.run(
+            [str(executable), "--version"],
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, None, str(exc)
+    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+    if proc.returncode != 0:
+        return False, None, truncate_output(combined or f"Exited with code {proc.returncode}", 600)
+    first_line = next((line.strip() for line in combined.splitlines() if line.strip()), "verified")
+    return True, first_line[:160], truncate_output(combined, 600)
+
+
+def _check_extracted_size(root_dir, max_bytes=MAX_EXTRACT_BYTES):
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root_dir, followlinks=False):
+        for fname in filenames:
+            fpath = Path(dirpath) / fname
+            try:
+                st = fpath.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+                if total > max_bytes:
+                    raise CadError(
+                        413,
+                        "extract_too_large",
+                        f"Extracted runtime exceeds maximum allowed size ({max_bytes} bytes).",
+                    )
+    return total
+
+
+def _safe_extract_archive(archive_path, extract_dir, max_bytes=MAX_EXTRACT_BYTES):
+    _assert_not_symlink(extract_dir, "extract directory")
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    extract_resolved = extract_dir.resolve()
+    total = 0
+    low = archive_path.name.lower()
+    if low.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                member_name = info.filename.replace("\\", "/")
+                if member_name.startswith("/") or ".." in Path(member_name).parts or ":" in member_name:
+                    raise CadError(403, "unsafe_archive", f"Unsafe archive entry: {member_name}")
+                total += info.file_size
+                if total > max_bytes:
+                    raise CadError(413, "extract_too_large", "Archive exceeds maximum extraction size.")
+                dest = (extract_dir / member_name).resolve()
+                if not dest.is_relative_to(extract_resolved):
+                    raise CadError(403, "unsafe_archive", "Archive entry escapes extraction directory.")
+                if info.is_dir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with zf.open(info, "r") as src, open(dest, "wb") as dst:
+                        shutil.copyfileobj(src, dst, DOWNLOAD_CHUNK_BYTES)
+    else:
+        with tarfile.open(archive_path, "r:*") as tf:
+            for member in tf.getmembers():
+                member_name = member.name.replace("\\", "/")
+                if member_name.startswith("/") or ".." in Path(member_name).parts or ":" in member_name:
+                    raise CadError(403, "unsafe_archive", f"Unsafe archive entry: {member_name}")
+                if member.issym() or member.islnk():
+                    link_target = (extract_dir / Path(member_name).parent / member.linkname).resolve()
+                    if not link_target.is_relative_to(extract_resolved):
+                        raise CadError(403, "unsafe_archive", f"Archive link escapes target directory: {member_name}")
+                total += max(0, member.size)
+                if total > max_bytes:
+                    raise CadError(413, "extract_too_large", "Archive exceeds maximum extraction size.")
+                dest = (extract_dir / member_name).resolve()
+                if not dest.is_relative_to(extract_resolved):
+                    raise CadError(403, "unsafe_archive", "Archive entry escapes extraction directory.")
+            tf.extractall(extract_dir, filter="data")
+
+
+def _locate_extracted_binary(root_dir, names, backend_dir):
+    backend_resolved = backend_dir.resolve()
+    direct_candidates = []
+    for name in names:
+        direct_candidates.extend([
+            root_dir / "usr" / "bin" / name,
+            root_dir / "bin" / name,
+            root_dir / name,
+        ])
+    for candidate in direct_candidates:
+        if candidate.exists():
+            resolved = candidate.resolve()
+            if resolved.is_relative_to(backend_resolved) and resolved.is_file():
+                return candidate
+
+    lower_names = {n.lower() for n in names}
+    for dirpath, _dirnames, filenames in os.walk(root_dir, followlinks=False):
+        for fname in filenames:
+            if fname.lower() in lower_names:
+                candidate = Path(dirpath) / fname
+                resolved = candidate.resolve()
+                if resolved.is_relative_to(backend_resolved) and resolved.is_file():
+                    return candidate
+
+    apprun = root_dir / "AppRun"
+    if apprun.exists():
+        resolved = apprun.resolve()
+        if resolved.is_relative_to(backend_resolved) and resolved.is_file():
+            return apprun
+    return None
+
+
+def _link_managed_binary(bin_path, target_bin, backend_dir):
+    backend_resolved = backend_dir.resolve()
+    target_resolved = target_bin.resolve()
+    if not target_resolved.is_relative_to(backend_resolved):
+        raise CadError(403, "path_forbidden", "Target binary must reside inside the backend runtime directory.")
+    _assert_not_symlink(bin_path.parent, "runtime bin directory")
+    bin_path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(target_resolved, 0o755)
+    if bin_path.exists() or bin_path.is_symlink():
+        bin_path.unlink()
+    rel_target = os.path.relpath(target_bin, bin_path.parent)
+    try:
+        os.symlink(rel_target, bin_path)
+    except OSError:
+        _write_exec_wrapper(bin_path, target_bin, appdir=None)
+    return bin_path
+
+
+def _write_exec_wrapper(bin_path, target_bin, appdir=None):
+    _assert_not_symlink(bin_path.parent, "runtime bin directory")
+    bin_path.parent.mkdir(parents=True, exist_ok=True)
+    if bin_path.exists() or bin_path.is_symlink():
+        bin_path.unlink()
+    lines = ["#!/bin/sh", "set -e"]
+    if appdir is not None:
+        lines.append(f'export APPDIR="{appdir}"')
+        lib_dirs = [
+            str(appdir / "usr" / "lib"),
+            str(appdir / "usr" / "lib" / "x86_64-linux-gnu"),
+            str(appdir / "lib"),
+        ]
+        existing_libs = ":".join(d for d in lib_dirs if Path(d).is_dir())
+        if existing_libs:
+            lines.append(f'export LD_LIBRARY_PATH="{existing_libs}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"')
+    lines.append(f'exec "{target_bin}" "$@"')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(bin_path, flags, 0o755)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(bin_path, 0o755)
+    return bin_path
+
+
+def _install_cadquery(args, data_dir, timeout_seconds):
+    meta = BACKEND_CATALOG["cadquery"]
+    _, tmp_root, backend_dir = runtime_paths(data_dir, "cadquery")
+    env, tmp_root, pip_cache = isolated_env(data_dir)
+    backend_dir.mkdir(parents=True, exist_ok=True)
+    venv_dir = backend_dir / "venv"
+    _assert_not_symlink(venv_dir, "cadquery venv")
+
+    requested = args.get("packages") or list(meta["default_packages"])
+    if not requested or any(pkg not in CADQUERY_ALLOWED_PACKAGES for pkg in requested):
+        raise CadError(400, "invalid_packages", "Packages must be drawn from cadquery, trimesh, manifold3d.")
+    allow_fallback = args.get("allow_fallback", True)
+    force = bool(args.get("force", False))
+
+    venv_python = venv_dir / "bin" / "python"
+    if force and venv_dir.exists():
+        shutil.rmtree(venv_dir)
+
+    if not venv_python.exists():
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "venv", str(venv_dir)],
+                cwd=str(backend_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=min(timeout_seconds, 180),
+                shell=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise CadError(504, "install_timeout", "Timed out creating isolated CadQuery venv.") from exc
+        if proc.returncode != 0 or not venv_python.exists():
+            raise CadError(
+                500,
+                "install_failed",
+                "Failed to create isolated Python venv for CadQuery.",
+                stderr=truncate_output(proc.stderr or proc.stdout, 1000),
+            )
+
+    def run_pip(packages):
+        cmd = [
+            str(venv_python), "-m", "pip", "install",
+            "--no-input",
+            "--cache-dir", str(pip_cache),
+            *packages,
+        ]
+        try:
+            return subprocess.run(
+                cmd,
+                cwd=str(backend_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                shell=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise CadError(504, "install_timeout", f"Timed out installing {', '.join(packages)}.") from exc
+
+    installed_packages = list(requested)
+    fallback_used = False
+    notes = []
+
+    pip_proc = run_pip(installed_packages)
+    if pip_proc.returncode != 0:
+        primary_err = truncate_output(pip_proc.stderr or pip_proc.stdout, 800)
+        if allow_fallback and installed_packages == ["cadquery"]:
+            notes.append(f"Primary cadquery install failed ({primary_err[:200]}); falling back to trimesh + manifold3d.")
+            installed_packages = list(meta["fallback_packages"])
+            fallback_used = True
+            fb_proc = run_pip(installed_packages)
+            if fb_proc.returncode != 0:
+                raise CadError(
+                    502,
+                    "install_failed",
+                    "Both cadquery and fallback trimesh+manifold3d installs failed.",
+                    stderr=truncate_output(fb_proc.stderr or fb_proc.stdout, 1000),
+                )
+        else:
+            raise CadError(
+                502,
+                "install_failed",
+                f"pip failed installing {', '.join(installed_packages)}.",
+                stderr=primary_err,
+            )
+
+    verify_code = (
+        "import importlib, json, sys\n"
+        "pkgs = json.loads(sys.argv[1])\n"
+        "versions = {}\n"
+        "for name in pkgs:\n"
+        "    mod = importlib.import_module(name)\n"
+        "    versions[name] = str(getattr(mod, '__version__', 'installed'))\n"
+        "print(json.dumps({'versions': versions}))\n"
+    )
+    try:
+        verify_proc = subprocess.run(
+            [str(venv_python), "-c", verify_code, json.dumps(installed_packages)],
+            cwd=str(backend_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            shell=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise CadError(504, "verify_timeout", "Timed out verifying CadQuery venv imports.") from exc
+
+    if verify_proc.returncode != 0:
+        raise CadError(
+            500,
+            "verify_failed",
+            "Installed packages failed import verification in isolated venv.",
+            stderr=truncate_output(verify_proc.stderr or verify_proc.stdout, 800),
+        )
+    try:
+        parsed = json.loads(verify_proc.stdout.strip().splitlines()[-1])
+        package_versions = parsed.get("versions", {})
+    except (IndexError, ValueError, TypeError):
+        package_versions = {pkg: "installed" for pkg in installed_packages}
+
+    cadquery_available = "cadquery" in package_versions
+    primary_version = (
+        package_versions.get("cadquery")
+        or next(iter(package_versions.values()), "installed")
+    )
+
+    receipt = {
+        "schema_version": 1,
+        "backend": "cadquery",
+        "name": meta["name"],
+        "status": "installed",
+        "source": "pip_venv",
+        "repository": meta["repository"],
+        "repository_url": meta["repository_url"],
+        "license": meta["license"],
+        "license_accepted": True,
+        "installed_at": _now_iso(),
+        "venv_path": str(venv_dir),
+        "python_path": str(venv_python),
+        "executable": str(venv_python),
+        "packages": installed_packages,
+        "package_versions": package_versions,
+        "cadquery_available": cadquery_available,
+        "fallback_used": fallback_used,
+        "version": primary_version,
+        "verified": True,
+    }
+    receipt_path = _write_json_atomic(backend_dir / "install.json", receipt)
+    return {
+        "backend": "cadquery",
+        "name": meta["name"],
+        "installed": True,
+        "ready": True,
+        "source": "pip_venv",
+        "path": str(venv_python),
+        "executable": str(venv_python),
+        "venv_path": str(venv_dir),
+        "receipt_path": str(receipt_path),
+        "version": primary_version,
+        "repository": meta["repository"],
+        "repository_url": meta["repository_url"],
+        "license": meta["license"],
+        "license_accepted": True,
+        "packages": installed_packages,
+        "package_versions": package_versions,
+        "fallback_used": fallback_used,
+        "verified": True,
+        "notes": notes,
+    }
+
+
+def _install_appimage_backend(backend, args, data_dir, timeout_seconds):
+    meta = BACKEND_CATALOG[backend]
+    _, tmp_root, backend_dir = runtime_paths(data_dir, backend)
+    env, tmp_root, _ = isolated_env(data_dir)
+    backend_dir.mkdir(parents=True, exist_ok=True)
+    bin_name = meta["bin_name"]
+    bin_dir = backend_dir / "bin"
+    bin_path = bin_dir / bin_name
+    force = bool(args.get("force", False))
+
+    if backend == "openscad" and not force:
+        system_bin = _safe_which(meta["which_names"])
+        if system_bin:
+            ok, version, detail = _verify_cli_version(system_bin, env, cwd=backend_dir)
+            if ok:
+                receipt = {
+                    "schema_version": 1,
+                    "backend": backend,
+                    "name": meta["name"],
+                    "status": "installed",
+                    "source": "system_path",
+                    "repository": meta["repository"],
+                    "repository_url": meta["repository_url"],
+                    "license": meta["license"],
+                    "license_accepted": True,
+                    "installed_at": _now_iso(),
+                    "executable": system_bin,
+                    "version": version,
+                    "verified": True,
+                }
+                receipt_path = _write_json_atomic(backend_dir / "install.json", receipt)
+                return {
+                    "backend": backend,
+                    "name": meta["name"],
+                    "installed": True,
+                    "ready": True,
+                    "source": "system_path",
+                    "path": system_bin,
+                    "executable": system_bin,
+                    "receipt_path": str(receipt_path),
+                    "version": version,
+                    "repository": meta["repository"],
+                    "repository_url": meta["repository_url"],
+                    "license": meta["license"],
+                    "license_accepted": True,
+                    "verified": True,
+                    "notes": ["Detected existing system binary via PATH."],
+                }
+
+    if backend == "freecad":
+        release_data = _fetch_json(meta["releases_api_url"], timeout=min(timeout_seconds, 60))
+        asset_name, download_url, tag_name = select_freecad_asset(release_data)
+    else:
+        try:
+            releases_data = _fetch_json(meta["releases_api_url"], timeout=min(timeout_seconds, 60))
+        except CadError:
+            releases_data = []
+        asset_name, download_url, tag_name = select_openscad_asset(releases_data)
+
+    asset_path = backend_dir / asset_name
+    _assert_not_symlink(asset_path, asset_name)
+    size_bytes, asset_sha256 = _download_file(
+        download_url,
+        asset_path,
+        tmp_root,
+        timeout=timeout_seconds,
+        max_bytes=MAX_DOWNLOAD_BYTES,
+    )
+
+    notes = []
+    source_kind = "appimage"
+    target_bin = asset_path
+
+    if asset_name.lower().endswith(".appimage"):
+        os.chmod(asset_path, 0o755)
+        direct_ok, version, direct_detail = _verify_cli_version(asset_path, env, cwd=backend_dir)
+        if direct_ok:
+            _link_managed_binary(bin_path, asset_path, backend_dir)
+            source_kind = "appimage"
+        else:
+            notes.append(f"Direct AppImage run unavailable ({direct_detail[:120]}); extracting via --appimage-extract.")
+            squashfs_root = backend_dir / "squashfs-root"
+            _assert_not_symlink(squashfs_root, "squashfs-root")
+            if squashfs_root.exists():
+                shutil.rmtree(squashfs_root)
+            try:
+                extract_proc = subprocess.run(
+                    [str(asset_path), "--appimage-extract"],
+                    cwd=str(backend_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    shell=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise CadError(504, "install_timeout", f"Timed out extracting {asset_name}.") from exc
+            if extract_proc.returncode != 0 or not squashfs_root.is_dir() or squashfs_root.is_symlink():
+                raise CadError(
+                    500,
+                    "extract_failed",
+                    f"Failed to extract {asset_name} using --appimage-extract.",
+                    stderr=truncate_output(extract_proc.stderr or extract_proc.stdout, 800),
+                )
+            _check_extracted_size(squashfs_root, MAX_EXTRACT_BYTES)
+            located = _locate_extracted_binary(squashfs_root, meta["which_names"], backend_dir)
+            if located is None:
+                raise CadError(
+                    500,
+                    "binary_not_found",
+                    f"Could not locate {bin_name} inside extracted {asset_name}.",
+                )
+            target_bin = located
+            source_kind = "appimage_extracted"
+            _link_managed_binary(bin_path, target_bin, backend_dir)
+            ok, version, detail = _verify_cli_version(bin_path, env, cwd=backend_dir)
+            if not ok:
+                # Some AppImages require APPDIR / LD_LIBRARY_PATH when run from squashfs-root.
+                _write_exec_wrapper(bin_path, target_bin, appdir=squashfs_root)
+                ok, version, detail = _verify_cli_version(bin_path, env, cwd=backend_dir)
+                if not ok:
+                    raise CadError(
+                        500,
+                        "verify_failed",
+                        f"Extracted {meta['name']} binary failed --version check.",
+                        stderr=detail,
+                    )
+    else:
+        extract_dir = backend_dir / "extracted"
+        _assert_not_symlink(extract_dir, "extracted")
+        if extract_dir.exists():
+            shutil.rmtree(extract_dir)
+        _safe_extract_archive(asset_path, extract_dir, MAX_EXTRACT_BYTES)
+        located = _locate_extracted_binary(extract_dir, meta["which_names"], backend_dir)
+        if located is None:
+            raise CadError(500, "binary_not_found", f"Could not locate {bin_name} inside archive {asset_name}.")
+        target_bin = located
+        source_kind = "archive"
+        _link_managed_binary(bin_path, target_bin, backend_dir)
+        ok, version, detail = _verify_cli_version(bin_path, env, cwd=backend_dir)
+        if not ok:
+            raise CadError(500, "verify_failed", f"{meta['name']} failed --version check.", stderr=detail)
+
+    version_text = version or tag_name or "installed"
+    receipt = {
+        "schema_version": 1,
+        "backend": backend,
+        "name": meta["name"],
+        "status": "installed",
+        "source": source_kind,
+        "repository": meta["repository"],
+        "repository_url": meta["repository_url"],
+        "license": meta["license"],
+        "license_accepted": True,
+        "installed_at": _now_iso(),
+        "executable": str(bin_path),
+        "target_binary": str(target_bin),
+        "asset_name": asset_name,
+        "download_url": download_url,
+        "size_bytes": size_bytes,
+        "sha256": asset_sha256,
+        "version": version_text,
+        "verified": True,
+    }
+    receipt_path = _write_json_atomic(backend_dir / "install.json", receipt)
+    return {
+        "backend": backend,
+        "name": meta["name"],
+        "installed": True,
+        "ready": True,
+        "source": source_kind,
+        "path": str(bin_path),
+        "executable": str(bin_path),
+        "receipt_path": str(receipt_path),
+        "version": version_text,
+        "repository": meta["repository"],
+        "repository_url": meta["repository_url"],
+        "license": meta["license"],
+        "license_accepted": True,
+        "sha256": asset_sha256,
+        "download_url": download_url,
+        "verified": True,
+        "notes": notes,
+    }
+
+
+def backend_install(args, data_dir):
+    backend = args["backend"]
+    if backend not in BACKEND_CATALOG:
+        raise CadError(400, "unknown_backend", f"Unsupported CAD backend: {backend}")
+    meta = BACKEND_CATALOG[backend]
+    if args.get("accept_license") is not True:
+        raise CadError(
+            400,
+            "license_required",
+            f"Explicit license acceptance (accept_license=True) is required before installing {meta['name']}. "
+            f"Upstream: {meta['repository_url']} ({meta['license']}).",
+            backend=backend,
+            repository=meta["repository"],
+            repository_url=meta["repository_url"],
+            license=meta["license"],
+            license_url=meta["license_url"],
+        )
+    timeout_seconds = int(args.get("timeout_seconds", DEFAULT_INSTALL_TIMEOUT))
+    if backend == "cadquery":
+        return _install_cadquery(args, data_dir, timeout_seconds)
+    return _install_appimage_backend(backend, args, data_dir, timeout_seconds)
+
+
+def backend_remove(args, data_dir):
+    backend = args["backend"]
+    if backend not in BACKEND_CATALOG:
+        raise CadError(400, "unknown_backend", f"Unsupported CAD backend: {backend}")
+    meta = BACKEND_CATALOG[backend]
+    _, _, backend_dir = runtime_paths(data_dir, backend)
+    removed = False
+    if backend_dir.exists():
+        _assert_not_symlink(backend_dir, f"runtime/{backend}")
+        shutil.rmtree(backend_dir)
+        removed = True
+    still_on_path = False
+    if "which_names" in meta:
+        still_on_path = _safe_which(meta["which_names"]) is not None
+    else:
+        try:
+            still_on_path = find_spec("cadquery") is not None
+        except (ImportError, ValueError):
+            still_on_path = False
+    msg = (
+        f"Removed managed {meta['name']} runtime from {backend_dir}."
+        if removed
+        else f"No managed {meta['name']} runtime was installed at {backend_dir}."
+    )
+    return {
+        "backend": backend,
+        "removed": removed,
+        "path": str(backend_dir),
+        "still_on_system_path": still_on_path,
+        "message": msg,
+    }
+
+
+def _managed_executable_safe(candidate, backend_dir):
+    if _is_c_drive_path(candidate):
+        return False
+    if not candidate.exists():
+        return False
+    resolved = candidate.resolve()
+    if _is_c_drive_path(resolved):
+        return False
+    return resolved.is_relative_to(backend_dir.resolve()) and resolved.is_file()
+
+
+def _detect_cadquery(data_dir):
+    meta = BACKEND_CATALOG["cadquery"]
+    _, _, backend_dir = runtime_paths(data_dir, "cadquery")
+    receipt, receipt_path = _read_receipt(backend_dir)
+    venv_dir = backend_dir / "venv"
+    venv_python = venv_dir / "bin" / "python"
+    base_info = {
+        "backend": "cadquery",
+        "name": meta["name"],
+        "repository": meta["repository"],
+        "repository_url": meta["repository_url"],
+        "license": meta["license"],
+        "license_url": meta["license_url"],
+        "ready": False,
+        "installed": False,
+        "source": None,
+        "path": None,
+        "version": None,
+        "packages": [],
+        "cadquery_available": False,
+        "fallback_used": False,
+        "receipt_path": None,
+    }
+    if venv_dir.exists() and not venv_dir.is_symlink() and venv_python.exists():
+        resolved_py = venv_python.resolve()
+        if not _is_c_drive_path(resolved_py):
+            pkgs = list(receipt.get("packages", [])) if receipt else []
+            cq_avail = bool(receipt.get("cadquery_available", "cadquery" in pkgs)) if receipt else True
+            base_info.update({
+                "ready": True,
+                "installed": True,
+                "source": (receipt or {}).get("source", "pip_venv"),
+                "path": str(venv_python),
+                "version": (receipt or {}).get("version"),
+                "packages": pkgs,
+                "cadquery_available": cq_avail,
+                "fallback_used": bool((receipt or {}).get("fallback_used", False)),
+                "receipt_path": str(receipt_path) if receipt_path else None,
+            })
+            return base_info
+    try:
+        spec = find_spec("cadquery")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None:
+        base_info.update({
+            "ready": True,
+            "installed": True,
+            "source": "host_python",
+            "path": sys.executable,
+            "packages": ["cadquery"],
+            "cadquery_available": True,
+        })
+    return base_info
+
+
+def _detect_cli_engine(backend, data_dir):
+    meta = BACKEND_CATALOG[backend]
+    _, _, backend_dir = runtime_paths(data_dir, backend)
+    receipt, receipt_path = _read_receipt(backend_dir)
+    bin_path = backend_dir / "bin" / meta["bin_name"]
+    base_info = {
+        "backend": backend,
+        "name": meta["name"],
+        "repository": meta["repository"],
+        "repository_url": meta["repository_url"],
+        "license": meta["license"],
+        "license_url": meta["license_url"],
+        "ready": False,
+        "installed": False,
+        "source": None,
+        "path": None,
+        "version": None,
+        "receipt_path": None,
+    }
+    if bin_path.exists() and not bin_path.parent.is_symlink() and _managed_executable_safe(bin_path, backend_dir):
+        base_info.update({
+            "ready": True,
+            "installed": True,
+            "source": (receipt or {}).get("source", "managed_runtime"),
+            "path": str(bin_path),
+            "version": (receipt or {}).get("version"),
+            "receipt_path": str(receipt_path) if receipt_path else None,
+        })
+        return base_info
+    if receipt and receipt.get("source") == "system_path":
+        exec_path = receipt.get("executable")
+        if exec_path and not _is_c_drive_path(exec_path) and Path(exec_path).exists():
+            base_info.update({
+                "ready": True,
+                "installed": True,
+                "source": "system_path",
+                "path": str(exec_path),
+                "version": receipt.get("version"),
+                "receipt_path": str(receipt_path) if receipt_path else None,
+            })
+            return base_info
+    found = _safe_which(meta["which_names"])
+    if found:
+        base_info.update({
+            "ready": True,
+            "installed": True,
+            "source": "system_path",
+            "path": found,
+            "version": (receipt or {}).get("version"),
+            "receipt_path": str(receipt_path) if receipt_path else None,
+        })
+    return base_info
+
+
+def detect_all_engines(data_dir):
+    return {
+        "cadquery": _detect_cadquery(data_dir),
+        "openscad": _detect_cli_engine("openscad", data_dir),
+        "freecad": _detect_cli_engine("freecad", data_dir),
+    }
+
+
+def resolve_openscad_binary(data_dir):
+    info = _detect_cli_engine("openscad", data_dir)
+    if not info["ready"] or not info["path"]:
+        meta = BACKEND_CATALOG["openscad"]
+        raise CadError(
+            503,
+            "backend_unavailable",
+            "OpenSCAD is not installed. Run backend_install with backend='openscad' and accept_license=True.",
+            backend="openscad",
+            repository=meta["repository"],
+            repository_url=meta["repository_url"],
+            license=meta["license"],
+        )
+    return info["path"]
+
+
+def resolve_cadquery_python(data_dir):
+    _, _, backend_dir = runtime_paths(data_dir, "cadquery")
+    venv_dir = backend_dir / "venv"
+    venv_python = venv_dir / "bin" / "python"
+    _assert_not_symlink(venv_dir, "cadquery venv")
+    if venv_dir.exists():
+        _assert_not_symlink(venv_dir / "bin", "cadquery venv bin")
+        if venv_python.exists():
+            resolved = venv_python.resolve()
+            if _is_c_drive_path(resolved):
+                raise CadError(403, "path_forbidden", "CadQuery interpreter cannot reside on C: drive.")
+            return str(venv_python)
+    meta = BACKEND_CATALOG["cadquery"]
+    raise CadError(
+        503,
+        "backend_unavailable",
+        "Isolated CadQuery runtime is not installed in data/runtime/cadquery/venv. "
+        "Run backend_install with backend='cadquery' and accept_license=True.",
+        backend="cadquery",
+        repository=meta["repository"],
+        repository_url=meta["repository_url"],
+        license=meta["license"],
+    )

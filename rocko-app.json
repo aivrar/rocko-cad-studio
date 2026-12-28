@@ -2,8 +2,8 @@
   "schema_version": 1,
   "app_id": "rocko-cad-studio",
   "name": "Rocko CAD Studio",
-  "version": "0.2.2",
-  "description": "Parametric mechanical CAD and 3D printing workbench with mesh export.",
+  "version": "0.3.0",
+  "description": "Parametric mechanical CAD and 3D printing workbench with 1-click OpenSCAD, CadQuery, and FreeCAD engines.",
   "tier": 2,
   "isolate_from_shared": true,
   "uses_rocko_components": [],
@@ -16,13 +16,14 @@
   "resources": {
     "gpu": false,
     "min_vram_mb": 0,
-    "max_timeout_seconds": 60
+    "max_timeout_seconds": 3600
   },
   "permissions": [
     "data.read",
     "data.write",
     "workspace.read",
-    "workspace.write"
+    "workspace.write",
+    "network"
   ],
   "ui": {
     "entrypoint": "ui/index.html"
@@ -1573,6 +1574,9 @@
               "trimesh": {
                 "type": "boolean"
               },
+              "freecad": {
+                "type": "boolean"
+              },
               "freecadcmd": {
                 "type": "boolean"
               },
@@ -1581,6 +1585,11 @@
               }
             },
             "additionalProperties": false
+          },
+          "engines": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": true
           },
           "units": {
             "type": "string"
@@ -1669,6 +1678,9 @@
           "db_initialized": {
             "type": "boolean"
           },
+          "runtime_root": {
+            "type": "string"
+          },
           "backends": {
             "type": "object",
             "properties": {
@@ -1684,6 +1696,9 @@
               "trimesh": {
                 "type": "boolean"
               },
+              "freecad": {
+                "type": "boolean"
+              },
               "freecadcmd": {
                 "type": "boolean"
               },
@@ -1692,6 +1707,11 @@
               }
             },
             "additionalProperties": false
+          },
+          "engines": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": true
           },
           "openscad": {
             "type": "object",
@@ -1830,6 +1850,251 @@
         "required": [
           "ok"
         ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "backend_install",
+      "description": "Install an opt-in CAD engine (cadquery, openscad, or freecad) into isolated data/runtime after explicit license acceptance.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "network"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "backend": {
+            "type": "string",
+            "enum": ["cadquery", "openscad", "freecad"]
+          },
+          "accept_license": {
+            "type": "boolean"
+          },
+          "packages": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["cadquery", "trimesh", "manifold3d"]
+            }
+          },
+          "allow_fallback": {
+            "type": "boolean"
+          },
+          "force": {
+            "type": "boolean"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 3600
+          }
+        },
+        "required": ["backend"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "status": {"type": "integer"},
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"},
+              "status": {"type": "integer"},
+              "backend": {"type": "string"},
+              "repository": {"type": "string"},
+              "repository_url": {"type": "string"},
+              "license": {"type": "string"},
+              "license_url": {"type": "string"}
+            },
+            "required": ["code", "message", "status"],
+            "additionalProperties": true
+          },
+          "backend": {"type": "string"},
+          "name": {"type": "string"},
+          "installed": {"type": "boolean"},
+          "ready": {"type": "boolean"},
+          "source": {"type": "string"},
+          "path": {"type": "string"},
+          "executable": {"type": "string"},
+          "venv_path": {"type": "string"},
+          "receipt_path": {"type": "string"},
+          "version": {"type": "string"},
+          "repository": {"type": "string"},
+          "repository_url": {"type": "string"},
+          "license": {"type": "string"},
+          "license_accepted": {"type": "boolean"},
+          "packages": {"type": "array", "items": {"type": "string"}},
+          "package_versions": {"type": "object", "properties": {}, "additionalProperties": true},
+          "fallback_used": {"type": "boolean"},
+          "verified": {"type": "boolean"},
+          "sha256": {"type": "string"},
+          "download_url": {"type": "string"},
+          "notes": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "backend_remove",
+      "description": "Remove a managed CAD engine installation from data/runtime/<backend>.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "backend": {
+            "type": "string",
+            "enum": ["cadquery", "openscad", "freecad"]
+          }
+        },
+        "required": ["backend"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "status": {"type": "integer"},
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"},
+              "status": {"type": "integer"}
+            },
+            "required": ["code", "message", "status"],
+            "additionalProperties": true
+          },
+          "backend": {"type": "string"},
+          "removed": {"type": "boolean"},
+          "path": {"type": "string"},
+          "still_on_system_path": {"type": "boolean"},
+          "message": {"type": "string"}
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "openscad_render",
+      "description": "Write a validated OpenSCAD script and execute OpenSCAD to render stl, 3mf, or png output.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "workspace.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "part_id": {"type": "string"},
+          "expected_revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+          "output_format": {"type": "string", "enum": ["stl", "3mf", "png"]},
+          "output_dir": {"type": "string"},
+          "filename": {"type": "string"},
+          "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600}
+        },
+        "required": ["part_id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "status": {"type": "integer"},
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"},
+              "status": {"type": "integer"}
+            },
+            "required": ["code", "message", "status"],
+            "additionalProperties": true
+          },
+          "part_id": {"type": "string"},
+          "revision": {"type": "integer"},
+          "backend": {"type": "string"},
+          "executable": {"type": "string"},
+          "output_format": {"type": "string"},
+          "format": {"type": "string"},
+          "scad_path": {"type": "string"},
+          "path": {"type": "string"},
+          "filename": {"type": "string"},
+          "size_bytes": {"type": "integer"},
+          "sha256": {"type": "string"},
+          "returncode": {"type": "integer"},
+          "stdout": {"type": "string"},
+          "stderr": {"type": "string"},
+          "command": {"type": "array", "items": {"type": "string"}},
+          "units": {"type": "string"}
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "cadquery_execute",
+      "description": "Execute a part's validated CadQuery script in the isolated data/runtime/cadquery/venv to export stl, obj, or step.",
+      "handler": "python",
+      "permissions": [
+        "data.read",
+        "data.write",
+        "workspace.write"
+      ],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "part_id": {"type": "string"},
+          "expected_revision": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+          "output_format": {"type": "string", "enum": ["stl", "obj", "step"]},
+          "output_dir": {"type": "string"},
+          "filename": {"type": "string"},
+          "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600}
+        },
+        "required": ["part_id"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "status": {"type": "integer"},
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"},
+              "status": {"type": "integer"}
+            },
+            "required": ["code", "message", "status"],
+            "additionalProperties": true
+          },
+          "part_id": {"type": "string"},
+          "revision": {"type": "integer"},
+          "backend": {"type": "string"},
+          "executable": {"type": "string"},
+          "output_format": {"type": "string"},
+          "format": {"type": "string"},
+          "path": {"type": "string"},
+          "filename": {"type": "string"},
+          "size_bytes": {"type": "integer"},
+          "sha256": {"type": "string"},
+          "returncode": {"type": "integer"},
+          "stdout": {"type": "string"},
+          "stderr": {"type": "string"},
+          "units": {"type": "string"}
+        },
+        "required": ["ok"],
         "additionalProperties": false
       }
     }
