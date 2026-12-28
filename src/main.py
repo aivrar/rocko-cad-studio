@@ -30,6 +30,7 @@ SCRIPT_LIMIT = 8_192
 WRITE_TOOLS = {"part_create", "param_update", "script_save", "export_mesh", "openscad_plan"}
 OPTIONAL_ENGINES = ("cadquery", "manifold3d", "trimesh")
 TEMPLATE_NAMES = {
+    "planetary_flange": "CNC Flanged Servo Gearbox Housing",
     "enclosure": "Enclosure", "l_bracket": "L-Bracket",
     "mounting_plate": "Mounting Plate", "spacer_ring": "Spacer Ring",
 }

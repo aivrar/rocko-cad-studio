@@ -50,7 +50,7 @@ class CadStudioTests(unittest.TestCase):
         names = {tool["name"] for tool in manifest["tools"]}
         self.assertEqual(names, set(cad.TOOLS))
         self.assertEqual(len(names), 11)
-        self.assertEqual(manifest["version"], "0.2.1")
+        self.assertEqual(manifest["version"], "0.2.2")
         unsupported = {"minLength", "maxLength", "minItems", "maxItems", "pattern"}
 
         def inspect_schema(value, *, allow_open=False, depth=0):
@@ -74,7 +74,7 @@ class CadStudioTests(unittest.TestCase):
         listed = self.call_tool("part_list")
         self.assertTrue(listed["ok"], listed)
         self.assertEqual({row["template"] for row in listed["templates"]},
-                         {"enclosure", "l_bracket", "mounting_plate", "spacer_ring"})
+                         {"planetary_flange", "enclosure", "l_bracket", "mounting_plate", "spacer_ring"})
         part = self.create(params={"outer_diameter": 24, "inner_diameter": 8, "height": 5})
         self.assertEqual(part["revision"], 1)
         self.assertEqual(part["template"], "spacer_ring")
@@ -87,12 +87,15 @@ class CadStudioTests(unittest.TestCase):
                             self.call_tool("part_list")["parts"]))
 
     def test_template_parameters_and_invalid_inputs(self):
-        for template in ("enclosure", "l_bracket", "mounting_plate", "spacer_ring"):
+        for template in ("planetary_flange", "enclosure", "l_bracket", "mounting_plate", "spacer_ring"):
             with self.subTest(template=template):
                 self.assertTrue(self.call_tool("part_create", {"template": template})["ok"])
         for arguments in ({}, {"template": "unknown"}, {"template": "spacer_ring", "extra": 1},
                           {"template": "spacer_ring", "params": {"width": -1}},
-                          {"template": "spacer_ring", "params": {"unknown": 3}}):
+                          {"template": "spacer_ring", "params": {"unknown": 3}},
+                          {"template": "planetary_flange", "params": {"flange_diameter": 60, "outer_diameter": 66}},
+                          {"template": "planetary_flange", "params": {"fin_count": 30}},
+                          {"template": "planetary_flange", "params": {"bolt_holes": 2}}):
             result = self.call_tool("part_create", arguments)
             self.assertFalse(result["ok"], result)
             self.assertIsInstance(result["status"], int)
@@ -143,6 +146,65 @@ class CadStudioTests(unittest.TestCase):
         bad_bed = self.call_tool("printability_check", {"part_id": part["part_id"], "bed_mm": [1, 1, 1]})
         self.assertTrue(bad_bed["ok"], bad_bed)
         self.assertFalse(bad_bed["fits_bed"])
+
+    def test_planetary_flange_mechanical_assembly(self):
+        part = self.create("planetary_flange", name="CNC Servo Gearbox Housing")
+        stats = part["mesh_stats"]
+        self.assertTrue(stats["watertight"])
+        self.assertGreaterEqual(stats["triangle_count"], 1500)
+        self.assertLessEqual(stats["triangle_count"], 4500)
+        self.assertEqual(stats["overhang_face_count"], 0)
+        self.assertEqual(tuple(round(v, 3) for v in stats["bounding_box_mm"]["size"]), (96.0, 96.0, 54.0))
+        # Verify Euler characteristic for genus 1 + bolt_holes (1 bearing bore + 6 countersunk bolts)
+        v_cnt = stats["vertex_count"]
+        f_cnt = stats["face_count"]
+        self.assertEqual(v_cnt - (f_cnt * 3 // 2) + f_cnt, 2 - 2 * (1 + part["params"]["bolt_holes"]))
+
+        evaluated = self.call_tool("mesh_evaluate", {"part_id": part["part_id"]})
+        self.assertTrue(evaluated["ok"], evaluated)
+        self.assertTrue(evaluated["watertight"])
+        self.assertEqual(evaluated["triangle_count"], f_cnt)
+
+        printable = self.call_tool("printability_check", {"part_id": part["part_id"]})
+        self.assertTrue(printable["ok"], printable)
+        self.assertTrue(printable["printable"])
+        self.assertTrue(printable["watertight"])
+        self.assertTrue(printable["fits_bed"])
+        self.assertGreaterEqual(printable["min_wall_mm"], 1.2)
+        self.assertFalse(printable["overhang_risk"])
+
+        # Starter CadQuery script must pass AST safety check and save cleanly
+        saved = self.call_tool("script_save", {
+            "part_id": part["part_id"],
+            "script": part["script"] + "\n# Verified CNC flange script\n",
+            "expected_sha256": part["script_sha256"],
+            "expected_revision": 1,
+        })
+        self.assertTrue(saved["ok"], saved)
+
+        # Parametric update changes geometry while remaining watertight
+        updated = self.call_tool("param_update", {
+            "part_id": part["part_id"],
+            "params": {"fin_count": 12, "bolt_holes": 8, "flange_diameter": 104, "height": 58},
+            "expected_revision": saved["revision"],
+        })
+        self.assertTrue(updated["ok"], updated)
+        upd_stats = updated["part"]["mesh_stats"]
+        self.assertTrue(upd_stats["watertight"])
+        self.assertEqual(upd_stats["overhang_face_count"], 0)
+        self.assertEqual(tuple(round(v, 3) for v in upd_stats["bounding_box_mm"]["size"]), (104.0, 104.0, 58.0))
+
+        # STL and OBJ exports succeed with verified SHA-256
+        exported = self.call_tool("export_mesh", {
+            "part_id": part["part_id"],
+            "format": "stl",
+            "output_dir": self.temp.name,
+            "filename": "gearbox_housing",
+        })
+        self.assertTrue(exported["ok"], exported)
+        stl_bytes = Path(exported["path"]).read_bytes()
+        self.assertEqual(exported["sha256"], hashlib.sha256(stl_bytes).hexdigest())
+        self.assertEqual(struct.unpack("<I", stl_bytes[80:84])[0], upd_stats["triangle_count"])
 
     def test_export_formats_receipts_and_containment(self):
         part = self.create()

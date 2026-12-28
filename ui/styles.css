@@ -500,10 +500,14 @@ body {
 
 .feature-builder {
   display: grid;
-  grid-template-columns: 1fr 1fr auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr) auto;
   gap: 5px;
   padding-top: 6px;
   border-top: 1px solid var(--border-subtle);
+}
+
+#new-part-name {
+  min-width: 196px;
 }
 
 /* Center Stage: 3D Canvas Viewport & Script Editor */
@@ -550,8 +554,8 @@ body {
   border-right: 1px solid var(--border-subtle);
   background: transparent;
   color: var(--text-secondary);
-  padding: 4px 8px;
-  font-size: 11px;
+  padding: 4px 6.5px;
+  font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -793,6 +797,8 @@ body {
 .muted-note {
   color: var(--text-muted);
   font-family: var(--font-sans);
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 
 /* Runtime Readiness Card */

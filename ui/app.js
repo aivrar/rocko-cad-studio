@@ -794,8 +794,8 @@ export function createCadStudioApp(doc = document, win = window) {
     activityLogList: doc.getElementById('activity-log-list'),
   };
 
-  const initialPreset = TEMPLATE_PRESETS.enclosure;
-  const initialScript = generateCadQueryScript('enclosure', initialPreset.params, initialPreset.defaultName);
+  const initialPreset = TEMPLATE_PRESETS.planetary_flange;
+  const initialScript = generateCadQueryScript('planetary_flange', initialPreset.params, initialPreset.defaultName);
 
   const state = {
     hostConnected: false,
@@ -808,7 +808,7 @@ export function createCadStudioApp(doc = document, win = window) {
     })),
     partId: null,
     partName: initialPreset.defaultName,
-    template: 'enclosure',
+    template: 'planetary_flange',
     revision: 1,
     paramFieldKey: 'params',
     savedParams: { ...initialPreset.params },
@@ -1022,11 +1022,18 @@ export function createCadStudioApp(doc = document, win = window) {
       const applyLocalValue = (rawVal) => {
         const parsed = Number.parseFloat(rawVal);
         if (!Number.isFinite(parsed)) return;
-        const isFillet = /fillet|chamfer/i.test(key);
-        const minAllowed = isFillet ? 0 : 0.01;
-        let clamped = Math.min(10000, Math.max(minAllowed, Math.round(parsed * 1000) / 1000));
-        if (isFillet && clamped > 0 && clamped < 0.01) {
-          clamped = 0.01;
+        let clamped;
+        if (key === 'fin_count' || key === 'fins') {
+          clamped = Math.round(Math.min(24, Math.max(6, parsed)));
+        } else if (key === 'bolt_holes' || key === 'bolt_count' || key === 'bolts') {
+          clamped = Math.round(Math.min(12, Math.max(3, parsed)));
+        } else {
+          const isFillet = /fillet|chamfer/i.test(key);
+          const minAllowed = isFillet ? 0 : 0.01;
+          clamped = Math.min(10000, Math.max(minAllowed, Math.round(parsed * 1000) / 1000));
+          if (isFillet && clamped > 0 && clamped < 0.01) {
+            clamped = 0.01;
+          }
         }
         state.workingParams[key] = clamped;
         state.paramsCustomizedForCreate = true;
@@ -1336,7 +1343,7 @@ export function createCadStudioApp(doc = document, win = window) {
   async function refreshPartList(autoSelectFirst = false) {
     if (isStandalonePreview()) {
       renderPartSelect();
-      pushActivity('part_list', '4 starter templates ready in preview');
+      pushActivity('part_list', `${state.templates.length} starter templates ready in preview`);
       return;
     }
     try {
@@ -1380,7 +1387,9 @@ export function createCadStudioApp(doc = document, win = window) {
       pushActivity('part_list', `${state.parts.length} saved part(s)`);
 
       if (autoSelectFirst && !state.partId && state.parts.length > 0) {
-        const firstId = state.parts[0].part_id || state.parts[0].id;
+        const preferred =
+          state.parts.find((p) => p.template === 'planetary_flange') || state.parts[0];
+        const firstId = preferred.part_id || preferred.id;
         if (firstId) {
           await loadPart(firstId);
         }

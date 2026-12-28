@@ -124,6 +124,25 @@ def write_export(path, root, data, *, create_root=False):
 OPENSCAD_LICENSE = "GPL-2.0-or-later + CGAL — user-installed external CLI"
 
 _SCAD_SOLIDS = {
+    "planetary_flange": """flange_h = min(max(4, height * 0.19), height * 0.32, 16);
+barrel_r = outer_diameter / 2 - min(max(1.8, (outer_diameter - bore_diameter) * 0.14), height * 0.14);
+bolt_r = (outer_diameter / 2 + flange_diameter / 2 - 1.6) / 2;
+difference() {
+    union() {
+        cylinder(d=flange_diameter, h=flange_h);
+        cylinder(r=barrel_r, h=height * 0.87);
+        cylinder(r=bore_diameter / 2 + (barrel_r - bore_diameter / 2) * 0.56, h=height);
+        for (i = [0 : fin_count - 1])
+            rotate([0, 0, i * 360 / fin_count])
+                translate([barrel_r - 1, -1.7, height * 0.26])
+                    cube([outer_diameter / 2 - barrel_r + 1, 3.4, height * 0.49]);
+    }
+    translate([0, 0, -eps]) cylinder(d=bore_diameter, h=height + 2*eps);
+    for (k = [0 : bolt_holes - 1])
+        rotate([0, 0, (k + 0.5) * 360 / bolt_holes])
+            translate([bolt_r, 0, -eps])
+                cylinder(d=5.2, h=flange_h + 2*eps);
+}""",
     "spacer_ring": """difference() {
     cylinder(d=outer_diameter, h=height);
     translate([0, 0, -eps]) cylinder(d=inner_diameter, h=height + 2*eps);

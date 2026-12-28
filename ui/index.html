@@ -36,6 +36,7 @@
         <form id="create-part-form" class="control-inline">
           <label class="sr-only" for="template-select">Starter Template</label>
           <select id="template-select" class="input-select" title="Starter parametric template">
+            <option value="planetary_flange" selected>CNC Gearbox Housing (mm)</option>
             <option value="enclosure">Enclosure (mm)</option>
             <option value="l_bracket">L-Bracket (mm)</option>
             <option value="mounting_plate">Mounting Plate (mm)</option>
@@ -48,7 +49,7 @@
             class="input-text"
             maxlength="80"
             placeholder="New part name..."
-            value="Sensor Enclosure"
+            value="CNC Servo Gearbox Housing"
           >
           <button id="btn-part-create" type="submit" class="btn btn-primary">+ Create Part</button>
         </form>
@@ -72,7 +73,7 @@
           <div class="card-header">
             <div>
               <h2 id="heading-params">Parametric Variables (mm)</h2>
-              <p id="param-template-label" class="card-subtitle">Template: enclosure</p>
+              <p id="param-template-label" class="card-subtitle">Template: planetary_flange</p>
             </div>
             <div class="header-actions">
               <button id="btn-param-reset" type="button" class="btn btn-xs btn-ghost">Reset</button>
@@ -106,7 +107,7 @@
               <option value="Boolean Union">Boolean Union</option>
               <option value="Boolean Cut">Boolean Cut</option>
             </select>
-            <button id="btn-feature-add" type="button" class="btn btn-xs btn-secondary">+ Add Feature</button>
+            <button id="btn-feature-add" type="button" class="btn btn-xs btn-secondary">+ Add</button>
           </div>
         </section>
       </aside>

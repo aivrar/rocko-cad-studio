@@ -2,7 +2,7 @@
   "schema_version": 1,
   "app_id": "rocko-cad-studio",
   "name": "Rocko CAD Studio",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Parametric mechanical CAD and 3D printing workbench with mesh export.",
   "tier": 2,
   "isolate_from_shared": true,
@@ -128,6 +128,7 @@
           "template": {
             "type": "string",
             "enum": [
+              "planetary_flange",
               "enclosure",
               "l_bracket",
               "mounting_plate",
@@ -145,17 +146,7 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "width_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "depth": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "depth_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -165,17 +156,7 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "length_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "height": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "height_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -185,17 +166,7 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "thickness_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "wall": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "wall_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -225,11 +196,6 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "hole_diameter_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "hole_dia": {
                 "type": "number",
                 "minimum": 0.01,
@@ -245,11 +211,6 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "outer_diameter_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "outer_dia": {
                 "type": "number",
                 "minimum": 0.01,
@@ -261,11 +222,6 @@
                 "maximum": 10000
               },
               "inner_diameter": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "inner_diameter_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -299,6 +255,51 @@
                 "type": "number",
                 "minimum": 0,
                 "maximum": 10000
+              },
+              "flange_diameter": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "flange_dia": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "flange_dia_mm": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "bore_diameter": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "bore_dia": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "bore_dia_mm": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "fin_count": {
+                "type": "number",
+                "minimum": 6,
+                "maximum": 24
+              },
+              "bolt_holes": {
+                "type": "number",
+                "minimum": 3,
+                "maximum": 12
+              },
+              "bolts": {
+                "type": "number",
+                "minimum": 3,
+                "maximum": 12
               }
             },
             "required": [],
@@ -312,17 +313,7 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "width_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "depth": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "depth_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -332,17 +323,7 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "length_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "height": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "height_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -352,17 +333,7 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "thickness_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "wall": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "wall_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -392,11 +363,6 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "hole_diameter_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "hole_dia": {
                 "type": "number",
                 "minimum": 0.01,
@@ -412,11 +378,6 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "outer_diameter_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "outer_dia": {
                 "type": "number",
                 "minimum": 0.01,
@@ -428,11 +389,6 @@
                 "maximum": 10000
               },
               "inner_diameter": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "inner_diameter_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -466,6 +422,51 @@
                 "type": "number",
                 "minimum": 0,
                 "maximum": 10000
+              },
+              "flange_diameter": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "flange_dia": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "flange_dia_mm": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "bore_diameter": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "bore_dia": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "bore_dia_mm": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "fin_count": {
+                "type": "number",
+                "minimum": 6,
+                "maximum": 24
+              },
+              "bolt_holes": {
+                "type": "number",
+                "minimum": 3,
+                "maximum": 12
+              },
+              "bolts": {
+                "type": "number",
+                "minimum": 3,
+                "maximum": 12
               }
             },
             "required": [],
@@ -629,17 +630,7 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "width_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "depth": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "depth_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -649,17 +640,7 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "length_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "height": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "height_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -669,17 +650,7 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "thickness_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "wall": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "wall_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -709,11 +680,6 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "hole_diameter_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "hole_dia": {
                 "type": "number",
                 "minimum": 0.01,
@@ -729,11 +695,6 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "outer_diameter_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "outer_dia": {
                 "type": "number",
                 "minimum": 0.01,
@@ -745,11 +706,6 @@
                 "maximum": 10000
               },
               "inner_diameter": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "inner_diameter_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -783,6 +739,51 @@
                 "type": "number",
                 "minimum": 0,
                 "maximum": 10000
+              },
+              "flange_diameter": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "flange_dia": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "flange_dia_mm": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "bore_diameter": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "bore_dia": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "bore_dia_mm": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "fin_count": {
+                "type": "number",
+                "minimum": 6,
+                "maximum": 24
+              },
+              "bolt_holes": {
+                "type": "number",
+                "minimum": 3,
+                "maximum": 12
+              },
+              "bolts": {
+                "type": "number",
+                "minimum": 3,
+                "maximum": 12
               }
             },
             "required": [],
@@ -796,17 +797,7 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "width_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "depth": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "depth_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -816,17 +807,7 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "length_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "height": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "height_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -836,17 +817,7 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "thickness_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "wall": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "wall_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -876,11 +847,6 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "hole_diameter_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "hole_dia": {
                 "type": "number",
                 "minimum": 0.01,
@@ -896,11 +862,6 @@
                 "minimum": 0.01,
                 "maximum": 10000
               },
-              "outer_diameter_mm": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
               "outer_dia": {
                 "type": "number",
                 "minimum": 0.01,
@@ -912,11 +873,6 @@
                 "maximum": 10000
               },
               "inner_diameter": {
-                "type": "number",
-                "minimum": 0.01,
-                "maximum": 10000
-              },
-              "inner_diameter_mm": {
                 "type": "number",
                 "minimum": 0.01,
                 "maximum": 10000
@@ -950,6 +906,51 @@
                 "type": "number",
                 "minimum": 0,
                 "maximum": 10000
+              },
+              "flange_diameter": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "flange_dia": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "flange_dia_mm": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "bore_diameter": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "bore_dia": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "bore_dia_mm": {
+                "type": "number",
+                "minimum": 0.01,
+                "maximum": 10000
+              },
+              "fin_count": {
+                "type": "number",
+                "minimum": 6,
+                "maximum": 24
+              },
+              "bolt_holes": {
+                "type": "number",
+                "minimum": 3,
+                "maximum": 12
+              },
+              "bolts": {
+                "type": "number",
+                "minimum": 3,
+                "maximum": 12
               }
             },
             "required": [],

@@ -9,6 +9,28 @@ export const PLA_DENSITY_G_CM3 = 1.24;
 export const PLA_COST_PER_KG_USD = 25.0;
 
 export const TEMPLATE_PRESETS = Object.freeze({
+  planetary_flange: {
+    id: 'planetary_flange',
+    label: 'CNC Gearbox Housing',
+    summary: 'Stepped CNC servo gearbox housing with radial cooling fins, chamfered countersunk mounting flange, stepped bearing bore & keyway.',
+    defaultName: 'CNC Servo Gearbox Housing',
+    params: {
+      outer_diameter: 66,
+      flange_diameter: 96,
+      height: 54,
+      bore_diameter: 28,
+      fin_count: 14,
+      bolt_holes: 6,
+    },
+    features: [
+      { id: 'feat_0', type: 'Cylinder', op: 'Base Solid', label: 'Mounting flange', enabled: true },
+      { id: 'feat_1', type: 'Cylinder', op: 'Boolean Union', label: 'Stepped gearbox barrel', enabled: true },
+      { id: 'feat_2', type: 'Gear/Mount', op: 'Boolean Union', label: 'Radial CNC cooling fins (14x)', enabled: true },
+      { id: 'feat_3', type: 'Cylinder', op: 'Boolean Union', label: 'Upper pilot & alignment boss', enabled: true },
+      { id: 'feat_4', type: 'Cylinder', op: 'Boolean Cut', label: 'Stepped bearing bore & keyway', enabled: true },
+      { id: 'feat_5', type: 'Cylinder', op: 'Boolean Cut', label: 'Countersunk bolt circle (6x)', enabled: true },
+    ],
+  },
   enclosure: {
     id: 'enclosure',
     label: 'Enclosure',
@@ -86,9 +108,27 @@ const PARAM_ALIASES = Object.freeze({
   inner_dia: 'inner_diameter',
   hole_dia: 'hole_diameter',
   fillet: 'fillet_radius',
+  flange_dia: 'flange_diameter',
+  bore_dia: 'bore_diameter',
+  fins: 'fin_count',
+  bolt_count: 'bolt_holes',
+  bolts: 'bolt_holes',
 });
 
 export const PARAM_SPECS = Object.freeze({
+  flange_diameter_mm: { label: 'Flange Diameter', min: 36, max: 200, step: 1, unit: 'mm' },
+  flange_diameter: { label: 'Flange Diameter', min: 36, max: 200, step: 1, unit: 'mm' },
+  flange_dia_mm: { label: 'Flange Diameter', min: 36, max: 200, step: 1, unit: 'mm' },
+  flange_dia: { label: 'Flange Diameter', min: 36, max: 200, step: 1, unit: 'mm' },
+  bore_diameter_mm: { label: 'Bore Diameter', min: 6, max: 140, step: 0.5, unit: 'mm' },
+  bore_diameter: { label: 'Bore Diameter', min: 6, max: 140, step: 0.5, unit: 'mm' },
+  bore_dia_mm: { label: 'Bore Diameter', min: 6, max: 140, step: 0.5, unit: 'mm' },
+  bore_dia: { label: 'Bore Diameter', min: 6, max: 140, step: 0.5, unit: 'mm' },
+  fin_count: { label: 'Fin Count', min: 6, max: 24, step: 1, unit: 'fins' },
+  fins: { label: 'Fin Count', min: 6, max: 24, step: 1, unit: 'fins' },
+  bolt_holes: { label: 'Bolt Holes', min: 3, max: 12, step: 1, unit: 'bolts' },
+  bolt_count: { label: 'Bolt Holes', min: 3, max: 12, step: 1, unit: 'bolts' },
+  bolts: { label: 'Bolt Holes', min: 3, max: 12, step: 1, unit: 'bolts' },
   width_mm: { label: 'Width (X)', min: 8, max: 240, step: 0.5, unit: 'mm' },
   width: { label: 'Width (X)', min: 8, max: 240, step: 0.5, unit: 'mm' },
   length_mm: { label: 'Length', min: 8, max: 240, step: 0.5, unit: 'mm' },
@@ -143,10 +183,19 @@ export function sanitizeTemplateParams(template = 'enclosure', rawParams = {}) {
     if (name === 'thickness' && tplKey === 'spacer_ring') name = 'height';
     if (name === 'thickness' && tplKey === 'enclosure') name = 'wall_thickness';
     if (name === 'height' && tplKey === 'mounting_plate') name = 'thickness';
+    if (name === 'inner_diameter' && tplKey === 'planetary_flange') name = 'bore_diameter';
     if (!(name in allowedDefaults) || name in out) continue;
 
     const parsed = typeof rawVal === 'number' ? rawVal : Number(rawVal);
     if (!Number.isFinite(parsed)) continue;
+    if (name === 'fin_count') {
+      out[name] = Math.round(clamp(parsed, 6, 24));
+      continue;
+    }
+    if (name === 'bolt_holes') {
+      out[name] = Math.round(clamp(parsed, 3, 12));
+      continue;
+    }
     const isFillet = name === 'fillet_radius';
     const minVal = isFillet ? 0 : 0.01;
     let clean = clamp(Math.round(parsed * 1000000) / 1000000, minVal, 10000);
@@ -161,8 +210,124 @@ export function sanitizeTemplateParams(template = 'enclosure', rawParams = {}) {
   return out;
 }
 
+function computePlanetaryFlangeDims(params = {}) {
+  const height = clamp(readParam(params, ['height', 'height_mm'], 54), 16, 1000);
+  const boreD = clamp(
+    readParam(params, ['bore_diameter', 'bore_diameter_mm', 'bore_dia', 'bore_dia_mm', 'inner_diameter', 'inner_diameter_mm'], 28),
+    4,
+    900
+  );
+  const outerD = clamp(
+    readParam(params, ['outer_diameter', 'outer_diameter_mm', 'outer_dia', 'outer_dia_mm'], 66),
+    boreD + 10,
+    960
+  );
+  const flangeD = clamp(
+    readParam(params, ['flange_diameter', 'flange_diameter_mm', 'flange_dia', 'flange_dia_mm'], 96),
+    outerD + 12,
+    1000
+  );
+  const finCount = Math.round(clamp(readParam(params, ['fin_count', 'fins'], 14), 6, 24));
+  const boltHoles = Math.round(clamp(readParam(params, ['bolt_holes', 'bolt_count', 'bolts'], 6), 3, 12));
+
+  const rFinTip = outerD * 0.5;
+  const rFlange = flangeD * 0.5;
+  const rBore = boreD * 0.5;
+
+  const radialBody = rFinTip - rBore;
+  const finDepth = Math.min(Math.max(1.8, radialBody * 0.28), radialBody * 0.35, height * 0.14);
+  const rRoot = rFinTip - finDepth;
+  const rCollar = Math.min(rFinTip - 0.8, rRoot + Math.min(1.8, finDepth * 0.34));
+
+  const hFlange = Math.min(Math.max(4.0, height * 0.19), height * 0.32, 16.0);
+  const cFlange = Math.min(1.6, hFlange * 0.16, Math.max(0.3, (rFlange - rFinTip) * 0.12));
+  const rFlangeFlat = rFlange - cFlange;
+
+  let rBolt;
+  let flangeBand;
+  if (rFlangeFlat - rFinTip >= 7.0) {
+    rBolt = (rFinTip + rFlangeFlat) * 0.5;
+    flangeBand = rFlangeFlat - rFinTip;
+  } else {
+    rBolt = (rCollar + rFlangeFlat) * 0.5;
+    flangeBand = rFlangeFlat - rCollar;
+  }
+
+  const maxChordR = rBolt * Math.sin(Math.PI / boltHoles) * 0.62;
+  const rCskMax = Math.max(
+    0.6,
+    Math.min(flangeBand * 0.34, maxChordR, rFlangeFlat - rBolt - 0.6, rBolt - rCollar - 1.0)
+  );
+  const rBoltHole = Math.min(Math.max(1.1, flangeBand * 0.195), rCskMax * 0.64, 4.0);
+  const cskDepth = Math.min(rBoltHole * 0.62, hFlange * 0.26, Math.max(0.25, rCskMax - rBoltHole));
+  const rCsk = rBoltHole + cskDepth;
+
+  const bodyWall = rRoot - rBore;
+  const rUpperStep = rBore + bodyWall * 0.80;
+  const cStep = Math.min(1.1, bodyWall * 0.09, height * 0.025);
+  const rPilot = rBore + bodyWall * 0.56;
+  const rBoss = Math.max(rPilot + 1.0, rUpperStep - cStep - 0.15);
+  const cTop = Math.min(1.0, (rPilot - rBore) * 0.15, height * 0.022);
+
+  const boreStep = Math.min(Math.max(0.7, (rPilot - rBore) * 0.30), 2.5);
+  const rBearingSeat = rBore + boreStep;
+  const cBot = Math.min(1.3, hFlange * 0.15, boreStep * 0.75);
+  const cBoreTop = Math.min(1.5, (rPilot - rBore) * 0.20, height * 0.03);
+  const kwDepth = Math.min(2.2, (rPilot - rBore) * 0.28);
+
+  const rInnerMax = Math.max(rCollar, rBearingSeat + cBot);
+  const rSeam = (rInnerMax + (rBolt - rCsk)) * 0.5;
+
+  const zCollarChamfer = hFlange + Math.max(1.0, height * 0.042);
+  const zCollarTop = zCollarChamfer + Math.max(0.6, (rCollar - rRoot) * 0.85);
+  const zFinBot = zCollarTop + 0.3;
+  let zFinRampTop = zFinBot + finDepth * 1.12;
+  const zFinTop = height * 0.75;
+  let zFinCrownBot = Math.max(zFinRampTop + 1.2, zFinTop - Math.min(2.8, finDepth * 0.55));
+  if (zFinCrownBot <= zFinRampTop + 0.5) {
+    zFinRampTop = zFinBot + Math.max(0.5, (zFinTop - zFinBot) * 0.28);
+    zFinCrownBot = zFinTop - Math.max(0.5, (zFinTop - zFinBot) * 0.14);
+  }
+  const zStepTop = height * 0.87;
+  const zStepChamfer = zStepTop - cStep;
+  const zPilotChamfer = height - cTop;
+
+  let zSeatTop = Math.max(hFlange + 1.2, height * 0.32);
+  let zBoreTaperTop = zSeatTop + boreStep * 1.15;
+  let zKwRampTop = zBoreTaperTop + kwDepth * 1.15;
+  const zBoreChamferBot = height - cBoreTop;
+  if (zKwRampTop >= zBoreChamferBot - 1.0) {
+    zSeatTop = hFlange * 0.85;
+    zBoreTaperTop = zSeatTop + Math.min(boreStep * 1.15, (zBoreChamferBot - zSeatTop) * 0.4);
+    zKwRampTop = zBoreTaperTop + Math.min(kwDepth * 1.15, (zBoreChamferBot - zBoreTaperTop) * 0.4);
+  }
+
+  return {
+    outerD, flangeD, height, boreD, finCount, boltHoles,
+    rFinTip, rFlange, rBore, finDepth, rRoot, rCollar,
+    hFlange, cFlange, rFlangeFlat, rBolt, rBoltHole, cskDepth, rCsk,
+    rUpperStep, cStep, rPilot, rBoss, cTop, boreStep, rBearingSeat,
+    cBot, cBoreTop, kwDepth, rSeam,
+    zCollarChamfer, zCollarTop, zFinBot, zFinRampTop, zFinCrownBot,
+    zFinTop, zStepChamfer, zStepTop, zPilotChamfer,
+    zSeatTop, zBoreTaperTop, zKwRampTop, zBoreChamferBot,
+  };
+}
+
 export function computeMinWallMm(template = 'enclosure', params = {}) {
   const tpl = String(template || 'enclosure').toLowerCase().trim();
+  if (tpl.includes('planetary') || tpl.includes('flange') || tpl.includes('gearbox')) {
+    const d = computePlanetaryFlangeDims(params);
+    const radialBarrelWall = d.rPilot - (d.rBore + d.kwDepth);
+    const flangeOuterWall = d.rFlangeFlat - (d.rBolt + d.rCsk);
+    const flangeInnerWall = (d.rBolt - d.rCsk) - d.rCollar;
+    const flangeAxialWall = d.hFlange - d.cskDepth;
+    const finBladeWidth = 2.0 * d.rFinTip * Math.sin((0.13 * Math.PI * 2) / d.finCount);
+    return Math.max(
+      0,
+      Math.min(radialBarrelWall, flangeOuterWall, flangeInnerWall, flangeAxialWall, finBladeWidth)
+    );
+  }
   if (tpl.includes('spacer') || tpl.includes('ring')) {
     const od = readParam(params, ['outer_diameter', 'outer_diameter_mm', 'outer_dia', 'outer_dia_mm'], 24);
     const id = readParam(params, ['inner_diameter', 'inner_diameter_mm', 'inner_dia', 'inner_dia_mm'], 10);
@@ -1087,13 +1252,346 @@ function appendExtraUserFeatures(mesh, features, boundsHint) {
   }
 }
 
+function buildPlanetaryFlangeMesh(params, features = []) {
+  const mesh = createEmptyMesh();
+  const d = computePlanetaryFlangeDims(params);
+  const tau = Math.PI * 2;
+  const fCnt = d.finCount;
+  const bCnt = d.boltHoles;
+  const pitch = tau / fCnt;
+
+  const vMap = new Map();
+  function addV(x, y, z) {
+    const rx = Math.round(x * 1e6) / 1e6 || 0;
+    const ry = Math.round(y * 1e6) / 1e6 || 0;
+    const rz = Math.round(z * 1e6) / 1e6 || 0;
+    const key = `${Math.round(rx * 1e5)},${Math.round(ry * 1e5)},${Math.round(rz * 1e5)}`;
+    const existing = vMap.get(key);
+    if (existing !== undefined) return existing;
+    const idx = mesh.vertices.length;
+    mesh.vertices.push([rx, ry, rz]);
+    vMap.set(key, idx);
+    return idx;
+  }
+
+  function addTri(a, b, c, tag) {
+    if (a === b || b === c || c === a) return;
+    mesh.faces.push([a, b, c]);
+    mesh.faceTags.push(tag);
+  }
+
+  function addQuad(a, b, c, e, tag) {
+    addTri(a, b, c, tag);
+    addTri(a, c, e, tag);
+  }
+
+  function quadStrip(ring0, ring1, tag) {
+    const n = ring0.length;
+    for (let i = 0; i < n; i += 1) {
+      const j = (i + 1) % n;
+      addQuad(ring0[i], ring0[j], ring1[j], ring1[i], tag);
+    }
+  }
+
+  function normAngle(a) {
+    const m = a % tau;
+    return m < 0 ? m + tau : m;
+  }
+
+  function angDist(a, b) {
+    let diff = normAngle(a - b + Math.PI) - Math.PI;
+    if (diff < -Math.PI) diff += tau;
+    return Math.abs(diff);
+  }
+
+  function zipConcentric(outerXY, outerAngs, innerXY, innerAngs, z, flip, tag) {
+    const na = outerXY.length;
+    const nb = innerXY.length;
+    const a0 = outerAngs[0];
+    let j0 = 0;
+    let bestD = Infinity;
+    for (let k = 0; k < nb; k += 1) {
+      const dist = angDist(innerAngs[k], a0);
+      if (dist < bestD) {
+        bestD = dist;
+        j0 = k;
+      }
+    }
+    const oV = outerXY.map((p) => addV(p[0], p[1], z));
+    const iV = new Array(nb);
+    const oAng = new Array(na);
+    const iAng = new Array(nb);
+    for (let k = 0; k < na; k += 1) {
+      oAng[k] = normAngle(outerAngs[k] - a0);
+    }
+    for (let k = 0; k < nb; k += 1) {
+      const idx = (j0 + k) % nb;
+      iV[k] = addV(innerXY[idx][0], innerXY[idx][1], z);
+      iAng[k] = normAngle(innerAngs[idx] - a0);
+    }
+    if (iAng[0] > Math.PI) iAng[0] -= tau;
+    for (let k = 1; k < nb; k += 1) {
+      while (iAng[k] <= iAng[k - 1]) iAng[k] += tau;
+    }
+
+    let ia = 0;
+    let ib = 0;
+    while (ia < na || ib < nb) {
+      const nextA = ia + 1 < na ? oAng[ia + 1] : oAng[0] + tau;
+      const nextB = ib + 1 < nb ? iAng[ib + 1] : iAng[0] + tau;
+      if (ib === nb || (ia < na && nextA <= nextB)) {
+        const p = oV[ia % na];
+        const q = oV[(ia + 1) % na];
+        const r = iV[ib % nb];
+        if (flip) addTri(p, r, q, tag);
+        else addTri(p, q, r, tag);
+        ia += 1;
+      } else {
+        const p = oV[ia % na];
+        const q = iV[(ib + 1) % nb];
+        const r = iV[ib % nb];
+        if (flip) addTri(p, r, q, tag);
+        else addTri(p, q, r, tag);
+        ib += 1;
+      }
+    }
+  }
+
+  const barrelAngs = [];
+  const finMask = [];
+  const finFracs = [
+    [0.0, false],
+    [0.28, false],
+    [0.37, true],
+    [0.63, true],
+    [0.72, false],
+  ];
+  for (let k = 0; k < fCnt; k += 1) {
+    const base = k * pitch;
+    for (const [frac, isTip] of finFracs) {
+      barrelAngs.push(normAngle(base + frac * pitch));
+      finMask.push(isTip);
+    }
+  }
+  const nBar = barrelAngs.length;
+
+  const bossAng = (-54.0 * Math.PI) / 180;
+  const kwAng = (126.0 * Math.PI) / 180;
+  let kBoss = 0;
+  let kKw = 0;
+  let bestBoss = Infinity;
+  let bestKw = Infinity;
+  for (let k = 0; k < fCnt; k += 1) {
+    const db = angDist((k + 0.5) * pitch, bossAng);
+    if (db < bestBoss) {
+      bestBoss = db;
+      kBoss = k;
+    }
+    const dk = angDist(k * pitch, kwAng);
+    if (dk < bestKw) {
+      bestKw = dk;
+      kKw = k;
+    }
+  }
+  const bossIdxSet = new Set([(kBoss * 5 + 2) % nBar, (kBoss * 5 + 3) % nBar]);
+  const kwCenterIdx = kKw * 5;
+  const kwIdxSet = new Set([
+    (kwCenterIdx - 1 + nBar) % nBar,
+    kwCenterIdx,
+    (kwCenterIdx + 1) % nBar,
+  ]);
+  const kwCenterAng = barrelAngs[kwCenterIdx];
+
+  const ringXY = (radii) =>
+    radii.map((r, i) => [r * Math.cos(barrelAngs[i]), r * Math.sin(barrelAngs[i])]);
+  const ringIds = (radii, z) =>
+    radii.map((r, i) => addV(r * Math.cos(barrelAngs[i]), r * Math.sin(barrelAngs[i]), z));
+
+  const rCollarArr = new Array(nBar).fill(d.rCollar);
+  const rRootArr = new Array(nBar).fill(d.rRoot);
+  const rFinnedArr = finMask.map((isTip) => (isTip ? d.rFinTip : d.rRoot));
+  const rStepArr = new Array(nBar).fill(d.rUpperStep);
+  const rStepChArr = new Array(nBar).fill(d.rUpperStep - d.cStep);
+  const rPilotArr = new Array(nBar);
+  const rPilotTopArr = new Array(nBar);
+  for (let i = 0; i < nBar; i += 1) {
+    rPilotArr[i] = bossIdxSet.has(i) ? d.rBoss : d.rPilot;
+    rPilotTopArr[i] = rPilotArr[i] - d.cTop;
+  }
+
+  const outerStations = [
+    { rad: rCollarArr, z: d.hFlange, tag: 'feat_1' },
+    { rad: rCollarArr, z: d.zCollarChamfer, tag: 'feat_1' },
+    { rad: rRootArr, z: d.zCollarTop, tag: 'feat_1' },
+    { rad: rRootArr, z: d.zFinBot, tag: 'feat_2' },
+    { rad: rFinnedArr, z: d.zFinRampTop, tag: 'feat_2' },
+    { rad: rFinnedArr, z: d.zFinCrownBot, tag: 'feat_2' },
+    { rad: rRootArr, z: d.zFinTop, tag: 'feat_1' },
+    { rad: rStepArr, z: d.zFinTop, tag: 'feat_1' },
+    { rad: rStepArr, z: d.zStepChamfer, tag: 'feat_1' },
+    { rad: rStepChArr, z: d.zStepTop, tag: 'feat_3' },
+    { rad: rPilotArr, z: d.zStepTop, tag: 'feat_3' },
+    { rad: rPilotArr, z: d.zPilotChamfer, tag: 'feat_3' },
+    { rad: rPilotTopArr, z: d.height, tag: 'feat_3' },
+  ];
+  const outerRings = outerStations.map((st) => ringIds(st.rad, st.z));
+  for (let s = 0; s < outerRings.length - 1; s += 1) {
+    quadStrip(outerRings[s], outerRings[s + 1], outerStations[s].tag);
+  }
+
+  const rBoreKwArr = new Array(nBar);
+  for (let i = 0; i < nBar; i += 1) {
+    if (kwIdxSet.has(i)) {
+      let da = normAngle(barrelAngs[i] - kwCenterAng + Math.PI) - Math.PI;
+      const flatR = (d.rBore + d.kwDepth) / Math.max(0.85, Math.cos(da));
+      rBoreKwArr[i] = Math.min(flatR, d.rBore + d.kwDepth * 1.08);
+    } else {
+      rBoreKwArr[i] = d.rBore;
+    }
+  }
+  const rBoreTopArr = rBoreKwArr.map((r) => r + d.cBoreTop);
+  const rBorePlainArr = new Array(nBar).fill(d.rBore);
+  const rSeatArr = new Array(nBar).fill(d.rBearingSeat);
+  const rSeatBotArr = new Array(nBar).fill(d.rBearingSeat + d.cBot);
+
+  const boreStations = [
+    { rad: rBoreTopArr, z: d.height },
+    { rad: rBoreKwArr, z: d.zBoreChamferBot },
+    { rad: rBoreKwArr, z: d.zKwRampTop },
+    { rad: rBorePlainArr, z: d.zBoreTaperTop },
+    { rad: rSeatArr, z: d.zSeatTop },
+    { rad: rSeatArr, z: d.cBot },
+    { rad: rSeatBotArr, z: 0.0 },
+  ];
+  const boreRings = boreStations.map((st) => ringIds(st.rad, st.z));
+
+  quadStrip(outerRings[outerRings.length - 1], boreRings[0], 'feat_3');
+  for (let s = 0; s < boreRings.length - 1; s += 1) {
+    quadStrip(boreRings[s], boreRings[s + 1], 'feat_4');
+  }
+
+  // Mounting flange outer rim & star-shaped countersunk bolt wedges
+  const halfSector = Math.PI / bCnt;
+  const alphaHole = Math.asin(Math.min(0.95, d.rCsk / d.rBolt));
+  const alphaStar = Math.acos(Math.min(0.98, d.rSeam / d.rBolt));
+  let alpha = Math.min(halfSector, Math.max(alphaHole * 1.18, (alphaHole + alphaStar) * 0.5));
+  if (alpha >= alphaStar) alpha = Math.min(halfSector, alphaStar * 0.90);
+  const hasSpacer = halfSector - alpha > 1e-4;
+
+  const mArc = 4;
+  const sGap = hasSpacer ? 4 : 0;
+  const flangeAngs = [];
+  const rOutFlat = d.rFlangeFlat;
+  const rSeam = d.rSeam;
+  const rBolt = d.rBolt;
+  const hFl = d.hFlange;
+  const zCskBot = hFl - d.cskDepth;
+  const boltOffset = halfSector;
+
+  for (let k = 0; k < bCnt; k += 1) {
+    const tc = boltOffset + k * (tau / bCnt);
+    const aLo = tc - alpha;
+    const aHi = tc + alpha;
+    const outerArc = [];
+    const innerArc = [];
+    for (let t = 0; t <= mArc; t += 1) {
+      const ang = aLo + ((aHi - aLo) * t) / mArc;
+      outerArc.push([rOutFlat * Math.cos(ang), rOutFlat * Math.sin(ang)]);
+      innerArc.push([rSeam * Math.cos(ang), rSeam * Math.sin(ang)]);
+    }
+    const mr = [rBolt * Math.cos(aHi), rBolt * Math.sin(aHi)];
+    const ml = [rBolt * Math.cos(aLo), rBolt * Math.sin(aLo)];
+    const perim = [...outerArc, mr, ...innerArc.slice().reverse(), ml];
+
+    const cx = rBolt * Math.cos(tc);
+    const cy = rBolt * Math.sin(tc);
+    const hTop = [];
+    const hMid = [];
+    const hBot = [];
+    for (const [px, py] of perim) {
+      const dx = px - cx;
+      const dy = py - cy;
+      const dist = Math.hypot(dx, dy) || 1;
+      const ux = dx / dist;
+      const uy = dy / dist;
+      hTop.push(addV(cx + d.rCsk * ux, cy + d.rCsk * uy, hFl));
+      hMid.push(addV(cx + d.rBoltHole * ux, cy + d.rBoltHole * uy, zCskBot));
+      hBot.push(addV(cx + d.rBoltHole * ux, cy + d.rBoltHole * uy, 0.0));
+    }
+
+    const npLen = perim.length;
+    for (let t = 0; t < npLen; t += 1) {
+      const tn = (t + 1) % npLen;
+      const p0t = addV(perim[t][0], perim[t][1], hFl);
+      const p1t = addV(perim[tn][0], perim[tn][1], hFl);
+      const p0b = addV(perim[t][0], perim[t][1], 0.0);
+      const p1b = addV(perim[tn][0], perim[tn][1], 0.0);
+      addQuad(p0t, p1t, hTop[tn], hTop[t], 'feat_0');
+      addQuad(hBot[t], hBot[tn], p1b, p0b, 'feat_0');
+      addQuad(hTop[t], hTop[tn], hMid[tn], hMid[t], 'feat_5');
+      addQuad(hMid[t], hMid[tn], hBot[tn], hBot[t], 'feat_5');
+    }
+
+    for (let t = 0; t < mArc; t += 1) {
+      flangeAngs.push(normAngle(aLo + ((aHi - aLo) * t) / mArc));
+    }
+
+    if (hasSpacer) {
+      const gLo = aHi;
+      const gHi = boltOffset + (k + 1) * (tau / bCnt) - alpha;
+      for (let t = 0; t < sGap; t += 1) {
+        const ang0 = gLo + ((gHi - gLo) * t) / sGap;
+        const ang1 = gLo + ((gHi - gLo) * (t + 1)) / sGap;
+        flangeAngs.push(normAngle(ang0));
+        const c0 = Math.cos(ang0);
+        const s0 = Math.sin(ang0);
+        const c1 = Math.cos(ang1);
+        const s1 = Math.sin(ang1);
+        for (const [r0, r1] of [[rSeam, rBolt], [rBolt, rOutFlat]]) {
+          addQuad(
+            addV(r1 * c0, r1 * s0, hFl),
+            addV(r1 * c1, r1 * s1, hFl),
+            addV(r0 * c1, r0 * s1, hFl),
+            addV(r0 * c0, r0 * s0, hFl),
+            'feat_0'
+          );
+          addQuad(
+            addV(r0 * c0, r0 * s0, 0.0),
+            addV(r0 * c1, r0 * s1, 0.0),
+            addV(r1 * c1, r1 * s1, 0.0),
+            addV(r1 * c0, r1 * s0, 0.0),
+            'feat_0'
+          );
+        }
+      }
+    }
+  }
+
+  const flBot = flangeAngs.map((a) => addV(rOutFlat * Math.cos(a), rOutFlat * Math.sin(a), 0.0));
+  const flLo = flangeAngs.map((a) => addV(d.rFlange * Math.cos(a), d.rFlange * Math.sin(a), d.cFlange));
+  const flHi = flangeAngs.map((a) => addV(d.rFlange * Math.cos(a), d.rFlange * Math.sin(a), hFl - d.cFlange));
+  const flTop = flangeAngs.map((a) => addV(rOutFlat * Math.cos(a), rOutFlat * Math.sin(a), hFl));
+  quadStrip(flBot, flLo, 'feat_0');
+  quadStrip(flLo, flHi, 'feat_0');
+  quadStrip(flHi, flTop, 'feat_0');
+
+  const seamXY = flangeAngs.map((a) => [rSeam * Math.cos(a), rSeam * Math.sin(a)]);
+  zipConcentric(seamXY, flangeAngs, ringXY(rCollarArr), barrelAngs, hFl, false, 'feat_0');
+  zipConcentric(seamXY, flangeAngs, ringXY(rSeatBotArr), barrelAngs, 0.0, true, 'feat_0');
+
+  appendExtraUserFeatures(mesh, features, { w: d.flangeD, d: d.flangeD, h: d.height });
+  return mesh;
+}
+
 /**
  * Generates deterministic watertight parametric 3D mesh (in mm) for any template + parameter map.
  */
 export function buildParametricMesh(template = 'enclosure', params = {}, features = []) {
   const key = String(template || 'enclosure').toLowerCase().trim();
   let rawMesh;
-  if (key.includes('bracket')) {
+  if (key.includes('planetary') || key.includes('flange') || key.includes('gearbox')) {
+    rawMesh = buildPlanetaryFlangeMesh(params, features);
+  } else if (key.includes('bracket')) {
     rawMesh = buildLBracketMesh(params, features);
   } else if (key.includes('plate')) {
     rawMesh = buildMountingPlateMesh(params, features);
@@ -1247,7 +1745,87 @@ export function computeMeshMetrics(vertices = [], faces = []) {
 export function generateCadQueryScript(template = 'enclosure', params = {}, partName = 'ParametricPart') {
   const key = String(template || 'enclosure').toLowerCase().trim();
   const safeTitle = String(partName || 'ParametricPart').replace(/[^A-Za-z0-9_ -]/g, '').trim() || 'ParametricPart';
-  const fmt = (n) => String(Math.round(Number(n) * 1000000) / 1000000);
+  const fmt = (n) => String(Math.round(Number(n) * 1000) / 1000);
+
+  if (key.includes('planetary') || key.includes('flange') || key.includes('gearbox')) {
+    const d = computePlanetaryFlangeDims(params);
+    return [
+      'import cadquery as cq',
+      'import math',
+      '',
+      `# ${safeTitle} — Dimensions are in millimeters.`,
+      `flange_diameter = ${fmt(d.flangeD)}`,
+      `outer_diameter = ${fmt(d.outerD)}`,
+      `height = ${fmt(d.height)}`,
+      `bore_diameter = ${fmt(d.boreD)}`,
+      `fin_count = ${d.finCount}`,
+      `bolt_holes = ${d.boltHoles}`,
+      '',
+      `flange_h = ${fmt(d.hFlange)}`,
+      `barrel_r = ${fmt(d.rRoot)}`,
+      `pilot_r = ${fmt(d.rPilot)}`,
+      `bolt_circle_r = ${fmt(d.rBolt)}`,
+      `bolt_dia = ${fmt(d.rBoltHole * 2)}`,
+      `csk_dia = ${fmt(d.rCsk * 2)}`,
+      '',
+      '# 1. Precision circular mounting flange with chamfered rim',
+      'body = (',
+      '    cq.Workplane("XY")',
+      '    .circle(flange_diameter / 2)',
+      '    .extrude(flange_h)',
+      '    .edges()',
+      `    .chamfer(${fmt(d.cFlange)})`,
+      ')',
+      '',
+      '# 2. Stepped cylindrical outer housing & upper pilot register',
+      'body = (',
+      '    body.faces(">Z")',
+      '    .workplane()',
+      '    .circle(barrel_r)',
+      `    .extrude(${fmt(d.zFinTop - d.hFlange)})`,
+      '    .faces(">Z")',
+      '    .workplane()',
+      `    .circle(${fmt(d.rUpperStep)})`,
+      `    .extrude(${fmt(d.zStepTop - d.zFinTop)})`,
+      '    .faces(">Z")',
+      '    .workplane()',
+      '    .circle(pilot_r)',
+      `    .extrude(${fmt(d.height - d.zStepTop)})`,
+      ')',
+      '',
+      '# 3. Radial CNC cooling fins around barrel',
+      `fin_len = ${fmt(d.finDepth + 1.4)}`,
+      'fins = (',
+      '    cq.Workplane("XY")',
+      `    .workplane(offset=${fmt(d.zFinBot)})`,
+      '    .polarArray(barrel_r + fin_len * 0.35, 0, 360, fin_count)',
+      '    .rect(fin_len, 3.4)',
+      `    .extrude(${fmt(d.zFinTop - d.zFinBot)})`,
+      ')',
+      'body = body.union(fins)',
+      '',
+      '# 4. Countersunk bolt circle on mounting flange',
+      'body = (',
+      '    body.faces("<Z")',
+      '    .workplane(offset=-flange_h)',
+      '    .polarArray(bolt_circle_r, 0, 360, bolt_holes)',
+      '    .cskHole(bolt_dia, csk_dia, 90)',
+      ')',
+      '',
+      '# 5. Stepped central precision bearing bore with keyway & chamfer',
+      'body = (',
+      '    body.faces(">Z")',
+      '    .workplane()',
+      '    .hole(bore_diameter)',
+      '    .center(bore_diameter / 2, 0)',
+      `    .rect(${fmt(d.kwDepth * 2)}, 4.2)`,
+      `    .cutBlind(-${fmt(d.height - d.zBoreTaperTop)})`,
+      ')',
+      '',
+      'result = body.val()',
+      '',
+    ].join('\n');
+  }
 
   if (key.includes('bracket')) {
     const w = readParam(params, ['width', 'width_mm'], 35);
@@ -1502,9 +2080,10 @@ export function projectPoint3D(point, camera, width, height) {
   };
 }
 
-function extractCreaseEdges(vertices, faces, creaseCosThreshold = 0.86) {
+function extractCreaseEdges(vertices, faces, creaseCosThreshold = 0.89) {
   const edgeMap = new Map();
   const faceNormals = new Array(faces.length);
+  const faceEdgeLists = new Array(faces.length);
 
   for (let i = 0; i < faces.length; i += 1) {
     const [ia, ib, ic] = faces[i];
@@ -1513,6 +2092,7 @@ function extractCreaseEdges(vertices, faces, creaseCosThreshold = 0.86) {
     const c = vertices[ic];
     if (!a || !b || !c) {
       faceNormals[i] = [0, 0, 1];
+      faceEdgeLists[i] = [];
       continue;
     }
     const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
@@ -1528,17 +2108,21 @@ function extractCreaseEdges(vertices, faces, creaseCosThreshold = 0.86) {
       [ib, ic],
       [ic, ia],
     ];
+    const refs = [];
     for (const [u, v] of pairs) {
       const lo = u < v ? u : v;
       const hi = u < v ? v : u;
       const key = `${lo}_${hi}`;
-      const existing = edgeMap.get(key);
+      let existing = edgeMap.get(key);
       if (!existing) {
-        edgeMap.set(key, { u: lo, v: hi, f0: i, f1: -1 });
+        existing = { u: lo, v: hi, f0: i, f1: -1, isCrease: false };
+        edgeMap.set(key, existing);
       } else if (existing.f1 === -1) {
         existing.f1 = i;
       }
+      refs.push(existing);
     }
+    faceEdgeLists[i] = refs;
   }
 
   const creaseEdges = [];
@@ -1546,18 +2130,20 @@ function extractCreaseEdges(vertices, faces, creaseCosThreshold = 0.86) {
   for (const e of edgeMap.values()) {
     allEdges.push([e.u, e.v]);
     if (e.f1 === -1) {
+      e.isCrease = true;
       creaseEdges.push([e.u, e.v]);
     } else {
       const n0 = faceNormals[e.f0];
       const n1 = faceNormals[e.f1];
       const dot = n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2];
       if (dot < creaseCosThreshold) {
+        e.isCrease = true;
         creaseEdges.push([e.u, e.v]);
       }
     }
   }
 
-  return { faceNormals, creaseEdges, allEdges };
+  return { faceNormals, creaseEdges, allEdges, faceEdgeLists };
 }
 
 export class CadViewport3D {
@@ -1575,16 +2161,17 @@ export class CadViewport3D {
     this.bedMm = { ...DEFAULT_BED_MM, ...(options.bedMm || {}) };
     this.selectedFeatureId = null;
 
-    this.yaw = -Math.PI * 0.32;
-    this.pitch = Math.PI * 0.22;
+    this.yaw = -Math.PI * 0.30;
+    this.pitch = Math.PI * 0.23;
     this.distance = 210;
-    this.target = [0, 0, 16];
+    this.target = [0, 0, 24];
 
     this.mesh = {
       vertices: [],
       faces: [],
       faceTags: [],
       faceNormals: [],
+      faceEdgeLists: [],
       creaseEdges: [],
       allEdges: [],
       metrics: computeMeshMetrics([], []),
@@ -1608,13 +2195,14 @@ export class CadViewport3D {
     const faces = Array.isArray(meshData?.faces) ? meshData.faces : [];
     const faceTags = Array.isArray(meshData?.faceTags) ? meshData.faceTags : [];
     const metrics = meshData?.metrics || computeMeshMetrics(vertices, faces);
-    const { faceNormals, creaseEdges, allEdges } = extractCreaseEdges(vertices, faces);
+    const { faceNormals, creaseEdges, allEdges, faceEdgeLists } = extractCreaseEdges(vertices, faces);
 
     this.mesh = {
       vertices,
       faces,
       faceTags,
       faceNormals,
+      faceEdgeLists,
       creaseEdges,
       allEdges,
       metrics,
@@ -1678,8 +2266,8 @@ export class CadViewport3D {
       this.yaw = 0;
       this.pitch = 0.02;
     } else {
-      this.yaw = -Math.PI * 0.32;
-      this.pitch = Math.PI * 0.22;
+      this.yaw = -Math.PI * 0.30;
+      this.pitch = Math.PI * 0.23;
     }
     this.fitToMesh();
   }
@@ -1690,13 +2278,13 @@ export class CadViewport3D {
       this.target = [
         (bbox.min[0] + bbox.max[0]) * 0.5,
         (bbox.min[1] + bbox.max[1]) * 0.5,
-        (bbox.min[2] + bbox.max[2]) * 0.5,
+        (bbox.min[2] + bbox.max[2]) * 0.5 - bbox.size[2] * 0.06,
       ];
       const diag = Math.hypot(bbox.size[0], bbox.size[1], bbox.size[2]);
-      this.distance = clamp(Math.max(45, diag * 2.15), 25, 1800);
+      this.distance = clamp(Math.max(40, diag * 1.78), 25, 1800);
     } else {
-      this.target = [0, 0, 16];
-      this.distance = 200;
+      this.target = [0, 0, 22];
+      this.distance = 190;
     }
     this.requestRender();
   }
@@ -1742,36 +2330,62 @@ export class CadViewport3D {
     const isLight = ownerDoc?.documentElement?.dataset?.theme === 'light';
     if (isLight) {
       return {
-        bgTop: '#eef3f9',
-        bgBottom: '#dde6f0',
-        gridMinor: 'rgba(100, 116, 139, 0.22)',
-        gridMajor: 'rgba(51, 65, 85, 0.42)',
+        isLight: true,
+        bgCenter: '#f6f9fd',
+        bgMid: '#e8eff7',
+        bgEdge: '#d7e2ee',
+        gridMinor: 'rgba(100, 116, 139, 0.18)',
+        gridMajor: 'rgba(51, 65, 85, 0.34)',
+        gridFrame: 'rgba(2, 132, 199, 0.36)',
+        shadowColor: 'rgba(15, 23, 42, 0.14)',
         bedOk: 'rgba(2, 132, 199, 0.45)',
         bedOverflow: 'rgba(225, 29, 72, 0.72)',
-        edgeCrease: 'rgba(15, 23, 42, 0.72)',
-        edgeWire: 'rgba(2, 132, 199, 0.78)',
-        dimLine: 'rgba(180, 83, 9, 0.85)',
-        dimBg: 'rgba(255, 255, 255, 0.9)',
-        dimText: '#92400e',
-        baseRgb: [78, 138, 196],
-        selectRgb: [234, 138, 24],
+        edgeCrease: 'rgba(15, 23, 42, 0.56)',
+        edgeSilhouette: 'rgba(15, 23, 42, 0.86)',
+        edgeWire: 'rgba(2, 132, 199, 0.80)',
+        dimAmberLine: 'rgba(217, 119, 6, 0.88)',
+        dimAmberText: '#92400e',
+        dimCyanLine: 'rgba(2, 132, 199, 0.88)',
+        dimCyanText: '#075985',
+        dimWitness: 'rgba(100, 116, 139, 0.45)',
+        dimBg: 'rgba(255, 255, 255, 0.94)',
+        baseRgb: [142, 158, 178],
+        machinedRgb: [176, 190, 206],
+        anodizedRgb: [122, 140, 164],
+        boreRgb: [132, 148, 168],
+        selectRgb: [234, 148, 28],
+        triadBg: 'rgba(255, 255, 255, 0.84)',
+        triadBorder: 'rgba(148, 163, 184, 0.45)',
         hudText: '#334155',
       };
     }
     return {
-      bgTop: '#0b1017',
-      bgBottom: '#131d2b',
-      gridMinor: 'rgba(148, 163, 184, 0.13)',
-      gridMajor: 'rgba(56, 189, 248, 0.28)',
-      bedOk: 'rgba(56, 189, 248, 0.35)',
-      bedOverflow: 'rgba(244, 63, 94, 0.75)',
-      edgeCrease: 'rgba(15, 23, 42, 0.88)',
-      edgeWire: 'rgba(125, 211, 252, 0.82)',
-      dimLine: 'rgba(245, 158, 11, 0.85)',
-      dimBg: 'rgba(15, 23, 42, 0.88)',
-      dimText: '#fbbf24',
-      baseRgb: [76, 162, 224],
-      selectRgb: [245, 158, 11],
+      isLight: false,
+      bgCenter: '#1b2638',
+      bgMid: '#101826',
+      bgEdge: '#080c13',
+      gridMinor: 'rgba(148, 163, 184, 0.095)',
+      gridMajor: 'rgba(56, 189, 248, 0.22)',
+      gridFrame: 'rgba(56, 189, 248, 0.34)',
+      shadowColor: 'rgba(2, 6, 14, 0.48)',
+      bedOk: 'rgba(56, 189, 248, 0.38)',
+      bedOverflow: 'rgba(244, 63, 94, 0.78)',
+      edgeCrease: 'rgba(11, 18, 29, 0.74)',
+      edgeSilhouette: 'rgba(4, 8, 14, 0.94)',
+      edgeWire: 'rgba(125, 211, 252, 0.84)',
+      dimAmberLine: 'rgba(245, 158, 11, 0.90)',
+      dimAmberText: '#fcd34d',
+      dimCyanLine: 'rgba(56, 189, 248, 0.90)',
+      dimCyanText: '#7dd3fc',
+      dimWitness: 'rgba(148, 163, 184, 0.34)',
+      dimBg: 'rgba(10, 16, 26, 0.92)',
+      baseRgb: [148, 168, 194],
+      machinedRgb: [170, 188, 210],
+      anodizedRgb: [124, 144, 172],
+      boreRgb: [132, 152, 178],
+      selectRgb: [245, 165, 36],
+      triadBg: 'rgba(10, 16, 26, 0.78)',
+      triadBorder: 'rgba(56, 189, 248, 0.28)',
       hudText: '#94a3b8',
     };
   }
@@ -1787,13 +2401,22 @@ export class CadViewport3D {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     const pal = this._readPalette();
-    if (typeof ctx.createLinearGradient === 'function') {
+    if (typeof ctx.createRadialGradient === 'function') {
+      const cx = w * 0.50;
+      const cy = h * 0.42;
+      const rad = Math.max(w, h) * 0.78;
+      const grad = ctx.createRadialGradient(cx, cy, 12, cx, cy, rad);
+      grad.addColorStop(0, pal.bgCenter);
+      grad.addColorStop(0.55, pal.bgMid);
+      grad.addColorStop(1, pal.bgEdge);
+      ctx.fillStyle = grad;
+    } else if (typeof ctx.createLinearGradient === 'function') {
       const grad = ctx.createLinearGradient(0, 0, 0, h);
-      grad.addColorStop(0, pal.bgTop);
-      grad.addColorStop(1, pal.bgBottom);
+      grad.addColorStop(0, pal.bgCenter);
+      grad.addColorStop(1, pal.bgEdge);
       ctx.fillStyle = grad;
     } else {
-      ctx.fillStyle = pal.bgTop;
+      ctx.fillStyle = pal.bgEdge;
     }
     ctx.fillRect(0, 0, w, h);
 
@@ -1808,6 +2431,10 @@ export class CadViewport3D {
 
     if (this.showGrid) {
       this._drawBuildGrid(ctx, camera, w, h, pal);
+    }
+
+    if (this.renderMode === 'shaded_edges' || this.renderMode === 'shaded') {
+      this._drawGroundContactShadow(ctx, camera, w, h, pal);
     }
 
     if (this.showBed) {
@@ -1840,20 +2467,77 @@ export class CadViewport3D {
     const halfSpan = 110; // 220 mm build plate (-110..+110 mm)
     const step = 10;
 
-    ctx.lineWidth = 1;
+    // Minor 10 mm grid
+    ctx.lineWidth = 0.85;
+    ctx.strokeStyle = pal.gridMinor;
     for (let g = -halfSpan; g <= halfSpan; g += step) {
-      const isMajor = g % 50 === 0;
-      ctx.strokeStyle = isMajor ? pal.gridMajor : pal.gridMinor;
+      if (g % 50 === 0 || Math.abs(g) === halfSpan) continue;
       this._drawLine3D(ctx, [g, -halfSpan, 0], [g, halfSpan, 0], camera, w, h);
       this._drawLine3D(ctx, [-halfSpan, g, 0], [halfSpan, g, 0], camera, w, h);
     }
 
-    // Center world X / Y origin accents on build plate
-    ctx.lineWidth = 1.4;
-    ctx.strokeStyle = 'rgba(239, 68, 68, 0.55)';
-    this._drawLine3D(ctx, [0, 0, 0.05], [40, 0, 0.05], camera, w, h);
-    ctx.strokeStyle = 'rgba(34, 197, 94, 0.55)';
-    this._drawLine3D(ctx, [0, 0, 0.05], [0, 40, 0.05], camera, w, h);
+    // Major 50 mm grid lines
+    ctx.lineWidth = 1.05;
+    ctx.strokeStyle = pal.gridMajor;
+    for (let g = -100; g <= 100; g += 50) {
+      this._drawLine3D(ctx, [g, -halfSpan, 0], [g, halfSpan, 0], camera, w, h);
+      this._drawLine3D(ctx, [-halfSpan, g, 0], [halfSpan, g, 0], camera, w, h);
+    }
+
+    // Crisp build-plate perimeter frame
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = pal.gridFrame;
+    this._drawLine3D(ctx, [-halfSpan, -halfSpan, 0], [halfSpan, -halfSpan, 0], camera, w, h);
+    this._drawLine3D(ctx, [halfSpan, -halfSpan, 0], [halfSpan, halfSpan, 0], camera, w, h);
+    this._drawLine3D(ctx, [halfSpan, halfSpan, 0], [-halfSpan, halfSpan, 0], camera, w, h);
+    this._drawLine3D(ctx, [-halfSpan, halfSpan, 0], [-halfSpan, -halfSpan, 0], camera, w, h);
+
+    // Center world X / Y origin datum guides on build plate
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = 'rgba(239, 68, 68, 0.52)';
+    this._drawLine3D(ctx, [0, 0, 0.04], [48, 0, 0.04], camera, w, h);
+    ctx.strokeStyle = 'rgba(34, 197, 94, 0.52)';
+    this._drawLine3D(ctx, [0, 0, 0.04], [0, 48, 0.04], camera, w, h);
+  }
+
+  _drawGroundContactShadow(ctx, camera, w, h, pal) {
+    const bbox = this.mesh.metrics?.bounding_box;
+    if (!bbox || this.mesh.vertices.length === 0) return;
+    const cx = (bbox.min[0] + bbox.max[0]) * 0.5;
+    const cy = (bbox.min[1] + bbox.max[1]) * 0.5;
+    const rx = Math.max(4, bbox.size[0] * 0.5);
+    const ry = Math.max(4, bbox.size[1] * 0.5);
+    const z0 = bbox.min[2] - 0.04;
+
+    ctx.save();
+    for (const [scale, alphaMul] of [[1.14, 0.26], [1.04, 0.44], [0.96, 0.55]]) {
+      const segs = 32;
+      let started = false;
+      ctx.beginPath();
+      for (let i = 0; i <= segs; i += 1) {
+        const ang = (Math.PI * 2 * i) / segs;
+        const p = projectPoint3D(
+          [cx + Math.cos(ang) * rx * scale, cy + Math.sin(ang) * ry * scale, z0],
+          camera,
+          w,
+          h
+        );
+        if (!p) continue;
+        if (!started) {
+          ctx.moveTo(p.sx, p.sy);
+          started = true;
+        } else {
+          ctx.lineTo(p.sx, p.sy);
+        }
+      }
+      if (started) {
+        ctx.closePath();
+        ctx.globalAlpha = alphaMul;
+        ctx.fillStyle = pal.shadowColor;
+        ctx.fill();
+      }
+    }
+    ctx.restore();
   }
 
   _drawBedEnvelope(ctx, camera, w, h, pal) {
@@ -1895,7 +2579,7 @@ export class CadViewport3D {
   }
 
   _drawMesh(ctx, camera, w, h, pal) {
-    const { vertices, faces, faceTags, faceNormals, creaseEdges, allEdges } = this.mesh;
+    const { vertices, faces, faceTags, faceNormals, faceEdgeLists, creaseEdges, allEdges } = this.mesh;
     if (vertices.length === 0 || faces.length === 0) return;
 
     const projected = new Array(vertices.length);
@@ -1904,7 +2588,7 @@ export class CadViewport3D {
     }
 
     if (this.renderMode === 'wireframe') {
-      ctx.lineWidth = 1.05;
+      ctx.lineWidth = 1.0;
       ctx.strokeStyle = pal.edgeWire;
       ctx.beginPath();
       for (const [u, v] of allEdges) {
@@ -1918,17 +2602,35 @@ export class CadViewport3D {
       return;
     }
 
-    // Camera-relative CAD studio key light + rim light + Z-up sky ambient so 360-deg orbit stays crisp
+    // 3-Point Anodized CNC Aluminum / Machined Titanium Studio Lighting
     const { right: camR, up: camU, eyeDir } = camera.basis;
-    const rawLx = -camR[0] * 0.36 + camU[0] * 0.54 + eyeDir[0] * 0.76;
-    const rawLy = -camR[1] * 0.36 + camU[1] * 0.54 + eyeDir[1] * 0.76;
-    const rawLz = -camR[2] * 0.36 + camU[2] * 0.54 + eyeDir[2] * 0.76;
-    const lLen = Math.hypot(rawLx, rawLy, rawLz) || 1;
-    const keyLight = [rawLx / lLen, rawLy / lLen, rawLz / lLen];
-    const fillLight = [camR[0] * 0.65 + eyeDir[0] * 0.35, camR[1] * 0.65 + eyeDir[1] * 0.35, camR[2] * 0.65 + 0.3];
-    const isXray = this.renderMode === 'xray';
+    const normVec = (vx, vy, vz) => {
+      const len = Math.hypot(vx, vy, vz) || 1;
+      return [vx / len, vy / len, vz / len];
+    };
+    const keyLight = normVec(
+      -camR[0] * 0.42 + camU[0] * 0.62 + eyeDir[0] * 0.66,
+      -camR[1] * 0.42 + camU[1] * 0.62 + eyeDir[1] * 0.66,
+      -camR[2] * 0.42 + camU[2] * 0.62 + eyeDir[2] * 0.66
+    );
+    const fillLight = normVec(
+      camR[0] * 0.76 + camU[0] * 0.16 + eyeDir[0] * 0.62,
+      camR[1] * 0.76 + camU[1] * 0.16 + eyeDir[1] * 0.62,
+      camR[2] * 0.76 + camU[2] * 0.16 + eyeDir[2] * 0.62
+    );
+    const rimLight = normVec(
+      camR[0] * 0.56 + camU[0] * 0.68 - eyeDir[0] * 0.48,
+      camR[1] * 0.56 + camU[1] * 0.68 - eyeDir[1] * 0.48,
+      camR[2] * 0.56 + camU[2] * 0.68 - eyeDir[2] * 0.48
+    );
+    const halfKey = normVec(keyLight[0] + eyeDir[0], keyLight[1] + eyeDir[1], keyLight[2] + eyeDir[2]);
+    const halfFill = normVec(fillLight[0] + eyeDir[0], fillLight[1] + eyeDir[1], fillLight[2] + eyeDir[2]);
 
+    const isXray = this.renderMode === 'xray';
+    const showEdges = this.renderMode === 'shaded_edges';
+    const isFrontFace = new Uint8Array(faces.length);
     const drawFaces = [];
+
     for (let i = 0; i < faces.length; i += 1) {
       const [ia, ib, ic] = faces[i];
       const pa = projected[ia];
@@ -1936,36 +2638,90 @@ export class CadViewport3D {
       const pc = projected[ic];
       if (!pa || !pb || !pc) continue;
 
-      // Screen-space winding backface cull (skip in xray mode so interior walls show!)
       const screenCross = (pb.sx - pa.sx) * (pc.sy - pa.sy) - (pb.sy - pa.sy) * (pc.sx - pa.sx);
-      if (!isXray && screenCross >= 0) {
-        // Notice: y screen axis points down, so CCW world front-facing triangles have screenCross < 0!
-        continue;
-      }
+      const front = screenCross < 0;
+      if (front) isFrontFace[i] = 1;
+      if (!isXray && !front) continue;
 
       const avgDepth = (pa.depth + pb.depth + pc.depth) / 3.0;
-      drawFaces.push({ index: i, pa, pb, pc, avgDepth });
+      const maxDepth = Math.max(pa.depth, pb.depth, pc.depth);
+      drawFaces.push({ index: i, pa, pb, pc, sortDepth: avgDepth * 0.85 + maxDepth * 0.15 });
     }
 
     // Painter's algorithm back-to-front
-    drawFaces.sort((a, b) => b.avgDepth - a.avgDepth);
+    drawFaces.sort((a, b) => b.sortDepth - a.sortDepth);
 
-    const alpha = isXray ? 0.38 : 1.0;
+    const alpha = isXray ? 0.34 : 1.0;
+    const isComplexAssembly = faces.length > 600;
+    const bbox = this.mesh.metrics?.bounding_box;
+    const zMin = bbox ? bbox.min[2] : 0;
+    const zSpan = bbox ? Math.max(1, bbox.size[2]) : 50;
+
     for (const item of drawFaces) {
-      const n = faceNormals[item.index] || [0, 0, 1];
-      const tag = faceTags[item.index];
+      const fi = item.index;
+      const n = faceNormals[fi] || [0, 0, 1];
+      const tag = faceTags[fi];
       const isSelected = this.selectedFeatureId && tag === this.selectedFeatureId;
-      const base = isSelected ? pal.selectRgb : pal.baseRgb;
 
-      const ndotl1 = Math.max(0, n[0] * keyLight[0] + n[1] * keyLight[1] + n[2] * keyLight[2]);
-      const ndotl2 = Math.max(0, n[0] * fillLight[0] + n[1] * fillLight[1] + n[2] * fillLight[2]);
-      const viewDot = Math.abs(n[0] * eyeDir[0] + n[1] * eyeDir[1] + n[2] * eyeDir[2]);
-      const spec = Math.pow(Math.max(0, ndotl1 * 0.7 + viewDot * 0.3), 8) * 34;
+      let base = pal.baseRgb;
+      let specGain = 96;
+      let cavityAo = 1.0;
 
-      const shade = 0.32 + ndotl1 * 0.52 + ndotl2 * 0.2;
-      const r = clamp(Math.round(base[0] * shade + spec), 0, 255);
-      const g = clamp(Math.round(base[1] * shade + spec), 0, 255);
-      const b = clamp(Math.round(base[2] * shade + spec), 0, 255);
+      if (isSelected) {
+        base = pal.selectRgb;
+        specGain = 105;
+      } else if (isComplexAssembly) {
+        if (tag === 'feat_0' || tag === 'feat_3') {
+          base = pal.machinedRgb;
+          specGain = 114;
+        } else if (tag === 'feat_1') {
+          base = pal.anodizedRgb;
+          specGain = 84;
+        } else if (tag === 'feat_2') {
+          base = pal.baseRgb;
+          specGain = 108;
+        } else if (tag === 'feat_4' || tag === 'feat_5') {
+          base = pal.boreRgb;
+          specGain = 104;
+          // Deep recessed bore / bolt shank walls get realistic internal cavity shadowing while chamfer funnels gleam
+          if (Math.abs(n[2]) < 0.25) {
+            cavityAo = 0.78;
+          } else if (n[2] > 0.35) {
+            base = pal.machinedRgb;
+            specGain = 128;
+          }
+        }
+      }
+
+      // Subtle vertical ambient gradient (grounded base slightly richer, upper decks catch studio sky)
+      const va = vertices[faces[fi][0]];
+      const vb = vertices[faces[fi][1]];
+      const vc = vertices[faces[fi][2]];
+      const avgZ = va && vb && vc ? (va[2] + vb[2] + vc[2]) / 3.0 : zMin;
+      const heightLift = 0.92 + 0.14 * clamp((avgZ - zMin) / zSpan, 0, 1);
+
+      const ndotk = Math.max(0, n[0] * keyLight[0] + n[1] * keyLight[1] + n[2] * keyLight[2]);
+      const ndotf = Math.max(0, n[0] * fillLight[0] + n[1] * fillLight[1] + n[2] * fillLight[2]);
+      const ndotr = Math.max(0, n[0] * rimLight[0] + n[1] * rimLight[1] + n[2] * rimLight[2]);
+      const viewDot = clamp(Math.abs(n[0] * eyeDir[0] + n[1] * eyeDir[1] + n[2] * eyeDir[2]), 0, 1);
+      const fresnel = Math.pow(1.0 - viewDot, 2.2);
+
+      // Hemisphere softbox bounce (Z-up machined surfaces reflect studio overhead light)
+      const hemi = 0.24 + 0.26 * (0.5 + 0.5 * n[2]);
+      const diffuse = (hemi + ndotk * 0.56 + ndotf * 0.22) * cavityAo * heightLift;
+
+      // Crisp metallic Blinn-Phong key glint + subtle secondary fill sheen
+      const ndothK = Math.max(0, n[0] * halfKey[0] + n[1] * halfKey[1] + n[2] * halfKey[2]);
+      const ndothF = Math.max(0, n[0] * halfFill[0] + n[1] * halfFill[1] + n[2] * halfFill[2]);
+      const specKey = Math.pow(ndothK, 22) * specGain * cavityAo;
+      const specFill = Math.pow(ndothF, 12) * 24 * cavityAo;
+
+      // Cool cyan-steel grazing rim specular sheen
+      const rimGlow = (ndotr * 0.58 + 0.42) * fresnel * (pal.isLight ? 30 : 78) * cavityAo;
+
+      const r = clamp(Math.round(base[0] * diffuse + specKey * 0.98 + specFill * 0.80 + rimGlow * 0.46), 0, 255);
+      const g = clamp(Math.round(base[1] * diffuse + specKey * 0.99 + specFill * 0.92 + rimGlow * 0.84), 0, 255);
+      const b = clamp(Math.round(base[2] * diffuse + specKey * 1.00 + specFill * 1.00 + rimGlow * 1.00), 0, 255);
 
       const fill = `rgba(${r}, ${g}, ${b}, ${alpha})`;
       ctx.fillStyle = fill;
@@ -1976,17 +2732,35 @@ export class CadViewport3D {
       ctx.closePath();
       ctx.fill();
 
-      // Anti-bleed seam stroke on opaque shaded triangles
       if (!isXray) {
         ctx.strokeStyle = fill;
-        ctx.lineWidth = 0.55;
+        ctx.lineWidth = 0.5;
         ctx.stroke();
+      }
+
+      // Painter-occluded technical CAD crease & silhouette edges (zero hidden-line bleed-through!)
+      if (showEdges && faceEdgeLists && faceEdgeLists[fi]) {
+        const edges = faceEdgeLists[fi];
+        for (let ei = 0; ei < edges.length; ei += 1) {
+          const e = edges[ei];
+          const isSilhouette = e.f1 === -1 || isFrontFace[e.f0] !== isFrontFace[e.f1];
+          if (!isSilhouette && !e.isCrease) continue;
+          const ea = projected[e.u];
+          const eb = projected[e.v];
+          if (!ea || !eb) continue;
+          ctx.beginPath();
+          ctx.moveTo(ea.sx, ea.sy);
+          ctx.lineTo(eb.sx, eb.sy);
+          ctx.lineWidth = isSilhouette ? 1.2 : 0.8;
+          ctx.strokeStyle = isSilhouette ? pal.edgeSilhouette : pal.edgeCrease;
+          ctx.stroke();
+        }
       }
     }
 
-    if (this.renderMode === 'shaded_edges' || isXray) {
-      ctx.lineWidth = isXray ? 1.0 : 1.15;
-      ctx.strokeStyle = isXray ? pal.edgeWire : pal.edgeCrease;
+    if (isXray) {
+      ctx.lineWidth = 0.95;
+      ctx.strokeStyle = pal.edgeWire;
       ctx.beginPath();
       for (const [u, v] of creaseEdges) {
         const a = projected[u];
@@ -2007,59 +2781,117 @@ export class CadViewport3D {
     const [sx, sy, sz] = bbox.size;
     if (sx <= 0 && sy <= 0 && sz <= 0) return;
 
-    const pad = Math.max(4, Math.min(14, Math.hypot(sx, sy) * 0.08));
+    const isCylindrical = Math.abs(sx - sy) < 0.25 && this.mesh.faces.length > 200;
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    const pad = Math.max(5, Math.min(11, Math.hypot(sx, sy) * 0.08));
     const lines = [
       {
+        wa: [minX, isCylindrical ? cy : minY, minZ],
+        wb: [maxX, isCylindrical ? cy : minY, minZ],
         a: [minX, minY - pad, minZ],
         b: [maxX, minY - pad, minZ],
-        text: `X ${sx.toFixed(1)} mm`,
+        text: isCylindrical ? `Ø ${sx.toFixed(1)} mm` : `X ${sx.toFixed(1)} mm`,
+        lineColor: pal.dimAmberLine,
+        textColor: pal.dimAmberText,
       },
       {
+        wa: [isCylindrical ? cx : maxX, minY, minZ],
+        wb: [isCylindrical ? cx : maxX, maxY, minZ],
         a: [maxX + pad, minY, minZ],
         b: [maxX + pad, maxY, minZ],
         text: `Y ${sy.toFixed(1)} mm`,
+        lineColor: pal.dimAmberLine,
+        textColor: pal.dimAmberText,
       },
       {
-        a: [maxX + pad, maxY + pad, minZ],
-        b: [maxX + pad, maxY + pad, maxZ],
+        wa: [isCylindrical ? cx : maxX, maxY, minZ],
+        wb: [isCylindrical ? cx : maxX, isCylindrical ? cy + sy * 0.22 : maxY, maxZ],
+        a: [maxX + pad, maxY + pad * 0.55, minZ],
+        b: [maxX + pad, maxY + pad * 0.55, maxZ],
         text: `Z ${sz.toFixed(1)} mm`,
+        lineColor: pal.dimCyanLine,
+        textColor: pal.dimCyanText,
       },
     ];
 
     ctx.save();
-    ctx.strokeStyle = pal.dimLine;
-    ctx.lineWidth = 1.15;
-    ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+
+    const drawArrowhead = (tip, tail, color) => {
+      const dx = tail.sx - tip.sx;
+      const dy = tail.sy - tip.sy;
+      const len = Math.hypot(dx, dy);
+      if (len < 10) return;
+      const ux = dx / len;
+      const uy = dy / len;
+      const px = -uy;
+      const py = ux;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(tip.sx, tip.sy);
+      ctx.lineTo(tip.sx + ux * 6.5 + px * 2.5, tip.sy + uy * 6.5 + py * 2.5);
+      ctx.lineTo(tip.sx + ux * 6.5 - px * 2.5, tip.sy + uy * 6.5 - py * 2.5);
+      ctx.closePath();
+      ctx.fill();
+    };
 
     for (const dim of lines) {
       const pa = projectPoint3D(dim.a, camera, w, h);
       const pb = projectPoint3D(dim.b, camera, w, h);
       if (!pa || !pb) continue;
+
+      // Extension witness lines from part corners
+      const pwa = projectPoint3D(dim.wa, camera, w, h);
+      const pwb = projectPoint3D(dim.wb, camera, w, h);
+      if (pwa && pwb) {
+        ctx.save();
+        if (typeof ctx.setLineDash === 'function') ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = pal.dimWitness;
+        ctx.lineWidth = 0.9;
+        ctx.beginPath();
+        ctx.moveTo(pwa.sx, pwa.sy);
+        ctx.lineTo(pa.sx, pa.sy);
+        ctx.moveTo(pwb.sx, pwb.sy);
+        ctx.lineTo(pb.sx, pb.sy);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Dimension bar & crisp engineering arrowheads
+      ctx.strokeStyle = dim.lineColor;
+      ctx.lineWidth = 1.15;
       ctx.beginPath();
       ctx.moveTo(pa.sx, pa.sy);
       ctx.lineTo(pb.sx, pb.sy);
       ctx.stroke();
+      drawArrowhead(pa, pb, dim.lineColor);
+      drawArrowhead(pb, pa, dim.lineColor);
 
+      // Pill badge callout
       const mx = (pa.sx + pb.sx) * 0.5;
       const my = (pa.sy + pb.sy) * 0.5;
       const measured =
         typeof ctx.measureText === 'function' ? ctx.measureText(dim.text).width : dim.text.length * 6.5;
-      const tw = measured + 10;
+      const tw = measured + 12;
+      const th = 18;
       ctx.fillStyle = pal.dimBg;
-      ctx.fillRect(mx - tw * 0.5, my - 9, tw, 18);
-      ctx.strokeRect(mx - tw * 0.5, my - 9, tw, 18);
-      ctx.fillStyle = pal.dimText;
+      ctx.strokeStyle = dim.lineColor;
+      ctx.lineWidth = 1.0;
+      ctx.fillRect(mx - tw * 0.5, my - th * 0.5, tw, th);
+      ctx.strokeRect(mx - tw * 0.5, my - th * 0.5, tw, th);
+      ctx.fillStyle = dim.textColor;
       ctx.fillText(dim.text, mx, my + 0.5);
     }
     ctx.restore();
   }
 
-  _drawAxisTriad(ctx, camera, _w, h, _pal) {
+  _drawAxisTriad(ctx, camera, _w, h, pal) {
     const cx = 44;
     const cy = h - 44;
-    const axisLen = 26;
+    const axisLen = 24;
     const { right, up, eyeDir } = camera.basis;
 
     const axes = [
@@ -2076,7 +2908,15 @@ export class CadViewport3D {
     axes.sort((a, b) => a.rz - b.rz);
 
     ctx.save();
-    ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ctx.fillStyle = pal.triadBg;
+    ctx.strokeStyle = pal.triadBorder;
+    ctx.lineWidth = 1.0;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 34, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
@@ -2092,9 +2932,9 @@ export class CadViewport3D {
 
       ctx.fillStyle = ax.color;
       ctx.beginPath();
-      ctx.arc(ex, ey, 3, 0, Math.PI * 2);
+      ctx.arc(ex, ey, 2.8, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillText(ax.label, cx + ax.rx * (axisLen + 10), cy - ax.ry * (axisLen + 10));
+      ctx.fillText(ax.label, cx + ax.rx * (axisLen + 9), cy - ax.ry * (axisLen + 9));
     }
     ctx.restore();
   }

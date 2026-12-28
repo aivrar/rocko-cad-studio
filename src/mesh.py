@@ -6,6 +6,10 @@ import math
 
 
 TEMPLATES = {
+    "planetary_flange": {
+        "outer_diameter": 66, "flange_diameter": 96, "height": 54,
+        "bore_diameter": 28, "fin_count": 14, "bolt_holes": 6,
+    },
     "enclosure": {"width": 80, "depth": 55, "height": 30, "wall_thickness": 2.4},
     "l_bracket": {"width": 35, "depth": 45, "height": 40, "thickness": 4},
     "mounting_plate": {"width": 80, "depth": 60, "thickness": 4, "hole_diameter": 5,
@@ -17,6 +21,8 @@ ALIASES = {
     "length": "depth", "wall": "wall_thickness", "leg_thickness": "thickness",
     "outer_dia": "outer_diameter", "inner_dia": "inner_diameter",
     "hole_dia": "hole_diameter", "fillet": "fillet_radius",
+    "flange_dia": "flange_diameter", "bore_dia": "bore_diameter",
+    "fins": "fin_count", "bolt_count": "bolt_holes", "bolts": "bolt_holes",
 }
 
 
@@ -35,8 +41,22 @@ def parameters(template, changes, previous=None):
             name = "wall_thickness"
         if name == "height" and template == "mounting_plate":
             name = "thickness"
+        if name == "inner_diameter" and template == "planetary_flange":
+            name = "bore_diameter"
         if name not in defaults or name in seen:
             raise ValueError("Unknown or duplicate parameter for this template.")
+        if name == "fin_count":
+            if type(value) not in (int, float) or abs(value - round(value)) > 1e-6 or not 6 <= round(value) <= 24:
+                raise ValueError("fin_count must be an integer from 6 to 24.")
+            values[name] = int(round(value))
+            seen.add(name)
+            continue
+        if name == "bolt_holes":
+            if type(value) not in (int, float) or abs(value - round(value)) > 1e-6 or not 3 <= round(value) <= 12:
+                raise ValueError("bolt_holes must be an integer from 3 to 12.")
+            values[name] = int(round(value))
+            seen.add(name)
+            continue
         minimum = 0 if name == "fillet_radius" else 0.01
         if type(value) not in (int, float) or not minimum <= value <= 10_000:
             raise ValueError(f"{name} must be a number from {minimum} to 10000 mm.")
@@ -44,6 +64,13 @@ def parameters(template, changes, previous=None):
         seen.add(name)
 
     t = values.get("wall_thickness", values.get("thickness", 0))
+    if template == "planetary_flange":
+        if values["height"] < 16.0:
+            raise ValueError("Gearbox housing height must be at least 16 mm.")
+        if round(values["outer_diameter"] - values["bore_diameter"], 6) < 10.0:
+            raise ValueError("Outer diameter must exceed bore diameter by at least 10 mm.")
+        if round(values["flange_diameter"] - values["outer_diameter"], 6) < 12.0:
+            raise ValueError("Flange diameter must exceed outer diameter by at least 12 mm.")
     if template == "enclosure":
         cavity = min(values["width"] - 2*t, values["depth"] - 2*t, values["height"] - t)
         if round(cavity, 6) < 0.01:
@@ -71,6 +98,20 @@ def features(template, p):
         return dict(name=name, type="cylinder", operation=operation, diameter_mm=diameter,
                     height_mm=height, origin_mm=origin)
 
+    if template == "planetary_flange":
+        d = _planetary_flange_dims(p)
+        return [
+            cylinder("Mounting flange", d["flange_d"], round(d["h_flange"], 3), (0, 0, 0), "union"),
+            cylinder("Stepped gearbox barrel", round(d["r_root"] * 2, 3),
+                     round(d["z_step_top"] - d["h_flange"], 3), (0, 0, round(d["h_flange"], 3)), "union"),
+            cylinder(f"Radial CNC cooling fins ({d['fin_count']}x)", d["outer_d"],
+                     round(d["z_fin_top"] - d["z_fin_bot"], 3), (0, 0, round(d["z_fin_bot"], 3)), "union"),
+            cylinder("Upper pilot & alignment boss", round(d["r_pilot"] * 2, 3),
+                     round(d["height"] - d["z_step_top"], 3), (0, 0, round(d["z_step_top"], 3)), "union"),
+            cylinder("Stepped bearing bore & keyway", d["bore_d"], d["height"], (0, 0, 0), "cut"),
+            cylinder(f"Countersunk bolt circle ({d['bolt_holes']}x)", round(d["r_bolt_hole"] * 2, 3),
+                     round(d["h_flange"], 3), (round(d["r_bolt"], 3), 0, 0), "cut"),
+        ]
     if template == "spacer_ring":
         return [
             cylinder("Outer cylinder", p["outer_diameter"], p["height"]),
@@ -94,6 +135,85 @@ def features(template, p):
 
 
 def starter_script(template, params):
+    if template == "planetary_flange":
+        d = _planetary_flange_dims(params)
+        r = lambda v: round(float(v), 3)
+        return "\n".join([
+            "import cadquery as cq",
+            "import math",
+            "",
+            "# CNC Flanged Servo Gearbox Housing — Dimensions are in millimeters.",
+            f"flange_diameter = {r(d['flange_d'])}",
+            f"outer_diameter = {r(d['outer_d'])}",
+            f"height = {r(d['height'])}",
+            f"bore_diameter = {r(d['bore_d'])}",
+            f"fin_count = {d['fin_count']}",
+            f"bolt_holes = {d['bolt_holes']}",
+            "",
+            f"flange_h = {r(d['h_flange'])}",
+            f"barrel_r = {r(d['r_root'])}",
+            f"pilot_r = {r(d['r_pilot'])}",
+            f"bolt_circle_r = {r(d['r_bolt'])}",
+            f"bolt_dia = {r(d['r_bolt_hole'] * 2)}",
+            f"csk_dia = {r(d['r_csk'] * 2)}",
+            "",
+            "# 1. Precision circular mounting flange with chamfered rim",
+            "body = (",
+            '    cq.Workplane("XY")',
+            "    .circle(flange_diameter / 2)",
+            "    .extrude(flange_h)",
+            "    .edges()",
+            f"    .chamfer({r(d['c_flange'])})",
+            ")",
+            "",
+            "# 2. Stepped cylindrical outer housing & upper pilot register",
+            "body = (",
+            '    body.faces(">Z")',
+            "    .workplane()",
+            "    .circle(barrel_r)",
+            f"    .extrude({r(d['z_fin_top'] - d['h_flange'])})",
+            '    .faces(">Z")',
+            "    .workplane()",
+            f"    .circle({r(d['r_upper_step'])})",
+            f"    .extrude({r(d['z_step_top'] - d['z_fin_top'])})",
+            '    .faces(">Z")',
+            "    .workplane()",
+            "    .circle(pilot_r)",
+            f"    .extrude({r(d['height'] - d['z_step_top'])})",
+            ")",
+            "",
+            "# 3. Radial CNC cooling fins around barrel",
+            f"fin_len = {r(d['fin_depth'] + 1.4)}",
+            "fins = (",
+            '    cq.Workplane("XY")',
+            f"    .workplane(offset={r(d['z_fin_bot'])})",
+            "    .polarArray(barrel_r + fin_len * 0.35, 0, 360, fin_count)",
+            "    .rect(fin_len, 3.4)",
+            f"    .extrude({r(d['z_fin_top'] - d['z_fin_bot'])})",
+            ")",
+            "body = body.union(fins)",
+            "",
+            "# 4. Countersunk bolt circle on mounting flange",
+            "body = (",
+            '    body.faces("<Z")',
+            "    .workplane(offset=-flange_h)",
+            "    .polarArray(bolt_circle_r, 0, 360, bolt_holes)",
+            "    .cskHole(bolt_dia, csk_dia, 90)",
+            ")",
+            "",
+            "# 5. Stepped central precision bearing bore with keyway & chamfer",
+            "body = (",
+            '    body.faces(">Z")',
+            "    .workplane()",
+            "    .hole(bore_diameter)",
+            "    .center(bore_diameter / 2, 0)",
+            f"    .rect({r(d['kw_depth'] * 2)}, 4.2)",
+            f"    .cutBlind(-{r(d['height'] - d['z_bore_taper_top'])})",
+            ")",
+            "",
+            "result = body.val()",
+            "",
+        ])
     lines = ["import cadquery as cq", "", "# Dimensions are in millimeters."]
     for index, feature in enumerate(features(template, params)):
         origin = tuple(round(v, 6) for v in feature["origin_mm"])
@@ -255,7 +375,335 @@ def plate(p):
     return mesh
 
 
+def _planetary_flange_dims(p):
+    outer_d = float(p["outer_diameter"])
+    flange_d = float(p["flange_diameter"])
+    height = float(p["height"])
+    bore_d = float(p["bore_diameter"])
+    fin_count = int(round(p["fin_count"]))
+    bolt_holes = int(round(p["bolt_holes"]))
+
+    r_fin_tip = outer_d / 2.0
+    r_flange = flange_d / 2.0
+    r_bore = bore_d / 2.0
+
+    radial_body = r_fin_tip - r_bore
+    fin_depth = min(max(1.8, radial_body * 0.28), radial_body * 0.35, height * 0.14)
+    r_root = r_fin_tip - fin_depth
+    r_collar = min(r_fin_tip - 0.8, r_root + min(1.8, fin_depth * 0.34))
+
+    h_flange = min(max(4.0, height * 0.19), height * 0.32, 16.0)
+    c_flange = min(1.6, h_flange * 0.16, max(0.3, (r_flange - r_fin_tip) * 0.12))
+    r_flange_flat = r_flange - c_flange
+
+    if r_flange_flat - r_fin_tip >= 7.0:
+        r_bolt = (r_fin_tip + r_flange_flat) * 0.5
+        flange_band = r_flange_flat - r_fin_tip
+    else:
+        r_bolt = (r_collar + r_flange_flat) * 0.5
+        flange_band = r_flange_flat - r_collar
+
+    max_chord_r = r_bolt * math.sin(math.pi / bolt_holes) * 0.62
+    r_csk_max = min(
+        flange_band * 0.34,
+        max_chord_r,
+        (r_flange_flat - r_bolt) - 0.6,
+        (r_bolt - r_collar) - 1.0,
+    )
+    r_csk_max = max(0.6, r_csk_max)
+    r_bolt_hole = min(max(1.1, flange_band * 0.195), r_csk_max * 0.64, 4.0)
+    csk_depth = min(r_bolt_hole * 0.62, h_flange * 0.26, max(0.25, r_csk_max - r_bolt_hole))
+    r_csk = r_bolt_hole + csk_depth
+
+    body_wall = r_root - r_bore
+    r_upper_step = r_bore + body_wall * 0.80
+    c_step = min(1.1, body_wall * 0.09, height * 0.025)
+    r_pilot = r_bore + body_wall * 0.56
+    r_boss = max(r_pilot + 1.0, r_upper_step - c_step - 0.15)
+    c_top = min(1.0, (r_pilot - r_bore) * 0.15, height * 0.022)
+
+    bore_step = min(max(0.7, (r_pilot - r_bore) * 0.30), 2.5)
+    r_bearing_seat = r_bore + bore_step
+    c_bot = min(1.3, h_flange * 0.15, bore_step * 0.75)
+    c_bore_top = min(1.5, (r_pilot - r_bore) * 0.20, height * 0.03)
+    kw_depth = min(2.2, (r_pilot - r_bore) * 0.28)
+
+    r_inner_max = max(r_collar, r_bearing_seat + c_bot)
+    r_seam = (r_inner_max + (r_bolt - r_csk)) * 0.5
+
+    z_collar_chamfer = h_flange + max(1.0, height * 0.042)
+    z_collar_top = z_collar_chamfer + max(0.6, (r_collar - r_root) * 0.85)
+    z_fin_bot = z_collar_top + 0.3
+    z_fin_ramp_top = z_fin_bot + fin_depth * 1.12
+    z_fin_top = height * 0.75
+    z_fin_crown_bot = max(z_fin_ramp_top + 1.2, z_fin_top - min(2.8, fin_depth * 0.55))
+    if z_fin_crown_bot <= z_fin_ramp_top + 0.5:
+        z_fin_ramp_top = z_fin_bot + max(0.5, (z_fin_top - z_fin_bot) * 0.28)
+        z_fin_crown_bot = z_fin_top - max(0.5, (z_fin_top - z_fin_bot) * 0.14)
+    z_step_top = height * 0.87
+    z_step_chamfer = z_step_top - c_step
+    z_pilot_chamfer = height - c_top
+
+    z_seat_top = max(h_flange + 1.2, height * 0.32)
+    z_bore_taper_top = z_seat_top + bore_step * 1.15
+    z_kw_ramp_top = z_bore_taper_top + kw_depth * 1.15
+    z_bore_chamfer_bot = height - c_bore_top
+    if z_kw_ramp_top >= z_bore_chamfer_bot - 1.0:
+        z_seat_top = h_flange * 0.85
+        z_bore_taper_top = z_seat_top + min(bore_step * 1.15, (z_bore_chamfer_bot - z_seat_top) * 0.4)
+        z_kw_ramp_top = z_bore_taper_top + min(kw_depth * 1.15, (z_bore_chamfer_bot - z_bore_taper_top) * 0.4)
+
+    return dict(
+        outer_d=outer_d, flange_d=flange_d, height=height, bore_d=bore_d,
+        fin_count=fin_count, bolt_holes=bolt_holes,
+        r_fin_tip=r_fin_tip, r_flange=r_flange, r_bore=r_bore,
+        fin_depth=fin_depth, r_root=r_root, r_collar=r_collar,
+        h_flange=h_flange, c_flange=c_flange, r_flange_flat=r_flange_flat,
+        r_bolt=r_bolt, r_bolt_hole=r_bolt_hole, csk_depth=csk_depth, r_csk=r_csk,
+        r_upper_step=r_upper_step, c_step=c_step, r_pilot=r_pilot, r_boss=r_boss, c_top=c_top,
+        bore_step=bore_step, r_bearing_seat=r_bearing_seat, c_bot=c_bot,
+        c_bore_top=c_bore_top, kw_depth=kw_depth, r_seam=r_seam,
+        z_collar_chamfer=z_collar_chamfer, z_collar_top=z_collar_top,
+        z_fin_bot=z_fin_bot, z_fin_ramp_top=z_fin_ramp_top,
+        z_fin_crown_bot=z_fin_crown_bot, z_fin_top=z_fin_top,
+        z_step_chamfer=z_step_chamfer, z_step_top=z_step_top,
+        z_pilot_chamfer=z_pilot_chamfer,
+        z_seat_top=z_seat_top, z_bore_taper_top=z_bore_taper_top,
+        z_kw_ramp_top=z_kw_ramp_top, z_bore_chamfer_bot=z_bore_chamfer_bot,
+    )
+
+
+def _zip_concentric_annulus(mesh, outer_pts, outer_angs, inner_pts, inner_angs, z, flip=False):
+    """Watertight two-pointer triangulation between two CCW concentric rings of arbitrary sizes."""
+    na, nb = len(outer_pts), len(inner_pts)
+    a0 = outer_angs[0]
+    j0 = min(range(nb), key=lambda k: abs(((inner_angs[k] - a0 + math.pi) % math.tau) - math.pi))
+    o_pts = [(p[0], p[1], z) for p in outer_pts]
+    i_pts = [(inner_pts[(j0 + k) % nb][0], inner_pts[(j0 + k) % nb][1], z) for k in range(nb)]
+    o_ang = [((outer_angs[k] - a0) % math.tau) for k in range(na)]
+    i_ang = [((inner_angs[(j0 + k) % nb] - a0) % math.tau) for k in range(nb)]
+    if i_ang[0] > math.pi:
+        i_ang[0] -= math.tau
+    for k in range(1, nb):
+        while i_ang[k] <= i_ang[k - 1]:
+            i_ang[k] += math.tau
+
+    def emit(p, q, r):
+        if flip:
+            mesh.triangle(p, r, q)
+        else:
+            mesh.triangle(p, q, r)
+
+    ia = ib = 0
+    while ia < na or ib < nb:
+        next_a = o_ang[ia + 1] if ia + 1 < na else o_ang[0] + math.tau
+        next_b = i_ang[ib + 1] if ib + 1 < nb else i_ang[0] + math.tau
+        if ib == nb or (ia < na and next_a <= next_b):
+            emit(o_pts[ia % na], o_pts[(ia + 1) % na], i_pts[ib % nb])
+            ia += 1
+        else:
+            emit(o_pts[ia % na], i_pts[(ib + 1) % nb], i_pts[ib % nb])
+            ib += 1
+
+
+def _quad_strip(mesh, ring0, ring1):
+    n = len(ring0)
+    for i in range(n):
+        j = (i + 1) % n
+        mesh.quad(ring0[i], ring0[j], ring1[j], ring1[i])
+
+
+def planetary_flange(p):
+    """Build a watertight 2-manifold CNC Flanged Servo Gearbox Housing in millimeters."""
+    d = _planetary_flange_dims(p)
+    mesh = Mesh()
+    f_cnt = d["fin_count"]
+    b_cnt = d["bolt_holes"]
+    pitch = math.tau / f_cnt
+
+    # 5 symmetric angular samples per cooling fin for sharp 2.1 deg flanks and smooth valleys
+    barrel_angs = []
+    fin_mask = []
+    for k in range(f_cnt):
+        base = k * pitch
+        for frac, is_tip in ((0.0, False), (0.28, False), (0.37, True), (0.63, True), (0.72, False)):
+            barrel_angs.append((base + frac * pitch) % math.tau)
+            fin_mask.append(is_tip)
+    n_bar = len(barrel_angs)
+
+    # Pick front-facing alignment boss around -54 deg (facing default isometric camera)
+    # and bore keyway on opposite far wall (+126 deg) so it is clearly visible down the bore.
+    boss_ang = -math.radians(54.0)
+    kw_ang = math.radians(126.0)
+    k_boss = min(range(f_cnt), key=lambda k: abs((((k + 0.5) * pitch - boss_ang + math.pi) % math.tau) - math.pi))
+    k_kw = min(range(f_cnt), key=lambda k: abs(((k * pitch - kw_ang + math.pi) % math.tau) - math.pi))
+    boss_center_idx = k_boss * 5
+    boss_indices = {(boss_center_idx + off) % n_bar for off in (2, 3)}
+    kw_center_idx = k_kw * 5
+    kw_indices = {(kw_center_idx + off) % n_bar for off in (-1, 0, 1)}
+    kw_center_ang = barrel_angs[kw_center_idx]
+
+    def ring_xy(radii):
+        return [(radii[i] * math.cos(barrel_angs[i]), radii[i] * math.sin(barrel_angs[i]))
+                for i in range(n_bar)]
+
+    def ring_xyz(radii, z):
+        return [(radii[i] * math.cos(barrel_angs[i]), radii[i] * math.sin(barrel_angs[i]), z)
+                for i in range(n_bar)]
+
+    r_collar_arr = [d["r_collar"]] * n_bar
+    r_root_arr = [d["r_root"]] * n_bar
+    r_finned_arr = [d["r_fin_tip"] if fin_mask[i] else d["r_root"] for i in range(n_bar)]
+    r_step_arr = [d["r_upper_step"]] * n_bar
+    r_step_ch_arr = [d["r_upper_step"] - d["c_step"]] * n_bar
+    r_pilot_arr = [d["r_boss"] if i in boss_indices else d["r_pilot"] for i in range(n_bar)]
+    r_pilot_top_arr = [r - d["c_top"] for r in r_pilot_arr]
+
+    # Outer barrel + radial cooling fins + stepped shoulder + pilot + alignment boss
+    outer_stations = [
+        (r_collar_arr, d["h_flange"]),
+        (r_collar_arr, d["z_collar_chamfer"]),
+        (r_root_arr, d["z_collar_top"]),
+        (r_root_arr, d["z_fin_bot"]),
+        (r_finned_arr, d["z_fin_ramp_top"]),
+        (r_finned_arr, d["z_fin_crown_bot"]),
+        (r_root_arr, d["z_fin_top"]),
+        (r_step_arr, d["z_fin_top"]),
+        (r_step_arr, d["z_step_chamfer"]),
+        (r_step_ch_arr, d["z_step_top"]),
+        (r_pilot_arr, d["z_step_top"]),
+        (r_pilot_arr, d["z_pilot_chamfer"]),
+        (r_pilot_top_arr, d["height"]),
+    ]
+    outer_rings = [ring_xyz(rad, z) for rad, z in outer_stations]
+    for s in range(len(outer_rings) - 1):
+        _quad_strip(mesh, outer_rings[s], outer_rings[s + 1])
+
+    # Inner stepped central precision bearing bore + keyway + lead-in chamfers
+    r_bore_kw_arr = []
+    for i in range(n_bar):
+        if i in kw_indices:
+            da = ((barrel_angs[i] - kw_center_ang + math.pi) % math.tau) - math.pi
+            flat_r = (d["r_bore"] + d["kw_depth"]) / max(0.85, math.cos(da))
+            r_bore_kw_arr.append(min(flat_r, d["r_bore"] + d["kw_depth"] * 1.08))
+        else:
+            r_bore_kw_arr.append(d["r_bore"])
+    r_bore_top_arr = [r + d["c_bore_top"] for r in r_bore_kw_arr]
+    r_bore_plain_arr = [d["r_bore"]] * n_bar
+    r_seat_arr = [d["r_bearing_seat"]] * n_bar
+    r_seat_bot_arr = [d["r_bearing_seat"] + d["c_bot"]] * n_bar
+
+    bore_stations = [
+        (r_bore_top_arr, d["height"]),
+        (r_bore_kw_arr, d["z_bore_chamfer_bot"]),
+        (r_bore_kw_arr, d["z_kw_ramp_top"]),
+        (r_bore_plain_arr, d["z_bore_taper_top"]),
+        (r_seat_arr, d["z_seat_top"]),
+        (r_seat_arr, d["c_bot"]),
+        (r_seat_bot_arr, 0.0),
+    ]
+    bore_rings = [ring_xyz(rad, z) for rad, z in bore_stations]
+
+    # Top annular deck (z = height) joins outer top chamfer to inner bore lead-in 1-to-1
+    _quad_strip(mesh, outer_rings[-1], bore_rings[0])
+    for s in range(len(bore_rings) - 1):
+        _quad_strip(mesh, bore_rings[s], bore_rings[s + 1])
+
+    # Mounting flange outer rim & star-shaped countersunk bolt wedges (zero T-junctions)
+    half_sector = math.pi / b_cnt
+    alpha_hole = math.asin(min(0.95, d["r_csk"] / d["r_bolt"]))
+    alpha_star = math.acos(min(0.98, d["r_seam"] / d["r_bolt"]))
+    alpha = min(half_sector, max(alpha_hole * 1.18, (alpha_hole + alpha_star) * 0.5))
+    alpha = min(half_sector, alpha_star * 0.90) if alpha >= alpha_star else alpha
+    has_spacer = (half_sector - alpha) > 1e-4
+
+    m_arc = 4
+    s_gap = 4 if has_spacer else 0
+    flange_angs = []
+    r_out_flat = d["r_flange_flat"]
+    r_seam = d["r_seam"]
+    r_bolt = d["r_bolt"]
+    h_fl = d["h_flange"]
+    z_csk_bot = h_fl - d["csk_depth"]
+
+    bolt_offset = half_sector
+    for k in range(b_cnt):
+        tc = bolt_offset + k * (math.tau / b_cnt)
+        a_lo = tc - alpha
+        a_hi = tc + alpha
+        outer_arc = [
+            (r_out_flat * math.cos(a_lo + (a_hi - a_lo) * t / m_arc),
+             r_out_flat * math.sin(a_lo + (a_hi - a_lo) * t / m_arc))
+            for t in range(m_arc + 1)
+        ]
+        inner_arc = [
+            (r_seam * math.cos(a_lo + (a_hi - a_lo) * t / m_arc),
+             r_seam * math.sin(a_lo + (a_hi - a_lo) * t / m_arc))
+            for t in range(m_arc + 1)
+        ]
+        mr = (r_bolt * math.cos(a_hi), r_bolt * math.sin(a_hi))
+        ml = (r_bolt * math.cos(a_lo), r_bolt * math.sin(a_lo))
+        perim = outer_arc + [mr] + list(reversed(inner_arc)) + [ml]
+
+        cx, cy = r_bolt * math.cos(tc), r_bolt * math.sin(tc)
+        h_top, h_mid, h_bot = [], [], []
+        for px, py in perim:
+            dx, dy = px - cx, py - cy
+            dist = math.hypot(dx, dy)
+            ux, uy = dx / dist, dy / dist
+            h_top.append((cx + d["r_csk"] * ux, cy + d["r_csk"] * uy, h_fl))
+            h_mid.append((cx + d["r_bolt_hole"] * ux, cy + d["r_bolt_hole"] * uy, z_csk_bot))
+            h_bot.append((cx + d["r_bolt_hole"] * ux, cy + d["r_bolt_hole"] * uy, 0.0))
+
+        np_len = len(perim)
+        for t in range(np_len):
+            tn = (t + 1) % np_len
+            p0t = (perim[t][0], perim[t][1], h_fl)
+            p1t = (perim[tn][0], perim[tn][1], h_fl)
+            p0b = (perim[t][0], perim[t][1], 0.0)
+            p1b = (perim[tn][0], perim[tn][1], 0.0)
+            mesh.quad(p0t, p1t, h_top[tn], h_top[t])
+            mesh.quad(h_bot[t], h_bot[tn], p1b, p0b)
+            mesh.quad(h_top[t], h_top[tn], h_mid[tn], h_mid[t])
+            mesh.quad(h_mid[t], h_mid[tn], h_bot[tn], h_bot[t])
+
+        for t in range(m_arc):
+            flange_angs.append((a_lo + (a_hi - a_lo) * t / m_arc) % math.tau)
+
+        if has_spacer:
+            g_lo = a_hi
+            g_hi = bolt_offset + (k + 1) * (math.tau / b_cnt) - alpha
+            for t in range(s_gap):
+                ang0 = g_lo + (g_hi - g_lo) * t / s_gap
+                ang1 = g_lo + (g_hi - g_lo) * (t + 1) / s_gap
+                flange_angs.append(ang0 % math.tau)
+                c0, s0 = math.cos(ang0), math.sin(ang0)
+                c1, s1 = math.cos(ang1), math.sin(ang1)
+                for r0, r1 in ((r_seam, r_bolt), (r_bolt, r_out_flat)):
+                    mesh.quad((r1 * c0, r1 * s0, h_fl), (r1 * c1, r1 * s1, h_fl),
+                              (r0 * c1, r0 * s1, h_fl), (r0 * c0, r0 * s0, h_fl))
+                    mesh.quad((r0 * c0, r0 * s0, 0.0), (r0 * c1, r0 * s1, 0.0),
+                              (r1 * c1, r1 * s1, 0.0), (r1 * c0, r1 * s0, 0.0))
+
+    fl_bot = [(r_out_flat * math.cos(a), r_out_flat * math.sin(a), 0.0) for a in flange_angs]
+    fl_lo = [(d["r_flange"] * math.cos(a), d["r_flange"] * math.sin(a), d["c_flange"]) for a in flange_angs]
+    fl_hi = [(d["r_flange"] * math.cos(a), d["r_flange"] * math.sin(a), h_fl - d["c_flange"]) for a in flange_angs]
+    fl_top = [(r_out_flat * math.cos(a), r_out_flat * math.sin(a), h_fl) for a in flange_angs]
+    _quad_strip(mesh, fl_bot, fl_lo)
+    _quad_strip(mesh, fl_lo, fl_hi)
+    _quad_strip(mesh, fl_hi, fl_top)
+
+    seam_xy = [(r_seam * math.cos(a), r_seam * math.sin(a)) for a in flange_angs]
+    collar_xy = ring_xy(r_collar_arr)
+    bore_bot_xy = ring_xy(r_seat_bot_arr)
+    _zip_concentric_annulus(mesh, seam_xy, flange_angs, collar_xy, barrel_angs, h_fl, flip=False)
+    _zip_concentric_annulus(mesh, seam_xy, flange_angs, bore_bot_xy, barrel_angs, 0.0, flip=True)
+    return mesh
+
+
 def tessellate(template, params):
+    if template == "planetary_flange":
+        return planetary_flange(params)
     if template == "spacer_ring":
         return ring(params)
     if template == "mounting_plate":
@@ -359,6 +807,15 @@ def stats(mesh):
 
 
 def min_wall(template, p):
+    if template == "planetary_flange":
+        d = _planetary_flange_dims(p)
+        radial_barrel_wall = d["r_pilot"] - (d["r_bore"] + d["kw_depth"])
+        flange_outer_wall = d["r_flange_flat"] - (d["r_bolt"] + d["r_csk"])
+        flange_inner_wall = (d["r_bolt"] - d["r_csk"]) - d["r_collar"]
+        flange_axial_wall = d["h_flange"] - d["csk_depth"]
+        fin_blade_width = 2.0 * d["r_fin_tip"] * math.sin(0.13 * math.tau / d["fin_count"])
+        return min(radial_barrel_wall, flange_outer_wall, flange_inner_wall,
+                   flange_axial_wall, fin_blade_width)
     if template == "enclosure":
         return p["wall_thickness"]
     if template == "spacer_ring":
