@@ -50,7 +50,7 @@ class CadStudioTests(unittest.TestCase):
         names = {tool["name"] for tool in manifest["tools"]}
         self.assertEqual(names, set(cad.TOOLS))
         self.assertEqual(len(names), 11)
-        self.assertEqual(manifest["version"], "0.2.0")
+        self.assertEqual(manifest["version"], "0.2.1")
         unsupported = {"minLength", "maxLength", "minItems", "maxItems", "pattern"}
 
         def inspect_schema(value, *, allow_open=False, depth=0):

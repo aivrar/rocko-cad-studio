@@ -23,7 +23,7 @@ import storage
 from storage import CadError
 
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DB_PATH = SRC_ROOT.parent / "data" / storage.DB_NAME
 RESPONSE_LIMIT = 35_800
 SCRIPT_LIMIT = 8_192
