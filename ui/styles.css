@@ -955,7 +955,22 @@ body {
 }
 
 /* Responsive Host Viewport Modes */
-body[data-mode="compact"] .workbench-grid,
+body[data-mode="compact"],
+body[data-mode="compact"] .workbench-shell {
+  overflow-y: auto;
+  height: auto;
+  min-height: 100vh;
+}
+
+body[data-mode="compact"] .workbench-grid {
+  grid-template-columns: 1fr;
+  overflow: visible;
+}
+
+body[data-mode="compact"] .center-stage {
+  grid-template-rows: 340px 230px;
+}
+
 @media (max-width: 980px) {
   html,
   body,

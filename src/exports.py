@@ -3,20 +3,23 @@
 from contextlib import contextmanager
 import errno
 import hashlib
+import json
 import math
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import struct
 import subprocess
 from uuid import uuid4
 
-from mesh import face_normal, parameters
-from storage import CadError, absolute_path, clean_path
+from mesh import Mesh, face_normal, parameters
+from storage import CadError, absolute_path, clean_path, paths_equal
 
 
-EXPORT_ROOTS = (Path("/var/lib/agent-rocko"), Path("/mnt/e"))
+EXPORT_ROOTS = ()
+O_NOFOLLOW_FLAG = getattr(os, "O_NOFOLLOW", 0)
 
 
 def encode_obj(mesh):
@@ -53,13 +56,17 @@ def encode_stl_ascii(mesh):
 
 
 def destination(output_dir, filename, suffix, data_dir, workspace_root):
-    default = absolute_path(data_dir) / "exports"
+    data_root = absolute_path(data_dir)
+    default = data_root / "exports"
     workspace = absolute_path(workspace_root) if workspace_root is not None else None
-    roots = EXPORT_ROOTS + (data_dir,) + ((workspace,) if workspace is not None else ())
+    roots = (data_root,) + ((workspace,) if workspace is not None else ())
     directory = default if output_dir is None else clean_path(output_dir)
     if not directory.is_absolute():
         directory = (workspace or default) / directory
-    candidates = [root for root in roots if root != Path("/") and directory.is_relative_to(root)]
+    candidates = [
+        root for root in roots
+        if root != Path(root.anchor or "/") and directory.is_relative_to(root)
+    ]
     if not candidates:
         raise CadError(403, "path_forbidden", "The export directory is outside the allowed roots.")
     root = max(candidates, key=lambda item: len(item.parts))
@@ -71,9 +78,31 @@ def destination(output_dir, filename, suffix, data_dir, workspace_root):
     return path, root
 
 
+def _ensure_no_symlink_chain(directory, root, *, create_root=False):
+    parts = directory.parts
+    if not parts:
+        raise CadError(403, "path_forbidden", "Export directories must be real directories.")
+    cursor = Path(parts[0])
+    for segment in parts[1:]:
+        cursor = cursor / segment
+        if cursor.is_symlink():
+            raise CadError(403, "path_forbidden", "Export directories must be real directories.")
+        if cursor.is_relative_to(root) and (not paths_equal(cursor, root) or create_root):
+            try:
+                cursor.mkdir(exist_ok=True)
+            except FileExistsError:
+                pass
+        if cursor.is_symlink() or not cursor.is_dir() or not paths_equal(cursor.resolve(), cursor):
+            raise CadError(403, "path_forbidden", "Export directories must be real directories.")
+    return cursor
+
+
 @contextmanager
 def directory_handle(directory, root, *, create_root=False):
     """Walk with no-follow directory handles so symlinks cannot redirect writes."""
+    if os.name == "nt" or not hasattr(os, "O_DIRECTORY") or not hasattr(os, "O_NOFOLLOW"):
+        yield _ensure_no_symlink_chain(directory, root, create_root=create_root)
+        return
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     descriptor = os.open("/", flags)
     try:
@@ -100,27 +129,50 @@ def directory_handle(directory, root, *, create_root=False):
 
 def write_export(path, root, data, *, create_root=False):
     with directory_handle(path.parent, root, create_root=create_root) as directory:
-        try:
-            destination_stat = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            if not stat.S_ISREG(destination_stat.st_mode):
+        if isinstance(directory, Path):
+            target = directory / path.name
+            if target.is_symlink():
                 raise CadError(403, "path_forbidden", "Export target must be a regular file.")
-        temporary = ".cad-" + uuid4().hex + ".tmp"
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-        descriptor = os.open(temporary, flags, 0o600, dir_fd=directory)
-        try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory)
-        finally:
+            if target.exists():
+                destination_stat = target.lstat()
+                if not stat.S_ISREG(destination_stat.st_mode):
+                    raise CadError(403, "path_forbidden", "Export target must be a regular file.")
+            temporary = directory / (".cad-" + uuid4().hex + ".tmp")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW_FLAG
+            descriptor = os.open(temporary, flags, 0o600)
             try:
-                os.unlink(temporary, dir_fd=directory)
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, target)
+            finally:
+                try:
+                    temporary.unlink()
+                except FileNotFoundError:
+                    pass
+        else:
+            try:
+                destination_stat = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
             except FileNotFoundError:
                 pass
+            else:
+                if not stat.S_ISREG(destination_stat.st_mode):
+                    raise CadError(403, "path_forbidden", "Export target must be a regular file.")
+            temporary = ".cad-" + uuid4().hex + ".tmp"
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            descriptor = os.open(temporary, flags, 0o600, dir_fd=directory)
+            try:
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            finally:
+                try:
+                    os.unlink(temporary, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
     return dict(path=str(path), filename=path.name, size_bytes=len(data),
                 sha256=hashlib.sha256(data).hexdigest())
 
@@ -190,10 +242,43 @@ def _truncate_text(text, limit=4000):
 
 
 def _validate_output_target(output):
-    if output.is_symlink() or output.resolve() != output:
+    if output.is_symlink() or not paths_equal(output.resolve(), output):
         raise CadError(403, "path_forbidden", "Use a regular local export target.")
     if output.exists() and (not output.is_file() or output.stat().st_nlink != 1):
         raise CadError(403, "path_forbidden", "Use a regular local export target.")
+
+
+def _run_subprocess_bounded(command, *, cwd, env, timeout_seconds):
+    popen_kwargs = dict(
+        cwd=str(cwd),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        shell=False,
+    )
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(command, **popen_kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+        return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name != "nt":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        raise
 
 
 def _sha256_file(path):
@@ -244,14 +329,11 @@ def openscad_render(part, args, data_dir, workspace_root, openscad_bin, isolated
 
     command = [str(openscad_bin), "-o", str(output_path), str(scad_path)]
     try:
-        proc = subprocess.run(
+        proc = _run_subprocess_bounded(
             command,
-            cwd=str(scad_path.parent),
+            cwd=scad_path.parent,
             env=render_env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_seconds,
-            shell=False,
+            timeout_seconds=timeout_seconds,
         )
     except subprocess.TimeoutExpired as exc:
         raise CadError(
@@ -321,7 +403,46 @@ _CADQUERY_RUNNER = """import sys
 script_path, out_path, fmt = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(script_path, "r", encoding="utf-8") as fh:
     source = fh.read()
-namespace = {"__name__": "__main__"}
+
+_SAFE_MODULES = frozenset({"cadquery", "math"})
+_real_import = __import__
+
+
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if level != 0 or name not in _SAFE_MODULES:
+        raise ImportError(f"Module '{name}' is not allowed in the CadQuery modeling sandbox.")
+    return _real_import(name, globals, locals, fromlist, 0)
+
+
+_SAFE_BUILTINS = {
+    "abs": abs,
+    "all": all,
+    "any": any,
+    "bool": bool,
+    "dict": dict,
+    "enumerate": enumerate,
+    "float": float,
+    "int": int,
+    "len": len,
+    "list": list,
+    "max": max,
+    "min": min,
+    "range": range,
+    "round": round,
+    "set": set,
+    "sum": sum,
+    "tuple": tuple,
+    "zip": zip,
+    "True": True,
+    "False": False,
+    "None": None,
+    "Exception": Exception,
+    "ValueError": ValueError,
+    "TypeError": TypeError,
+    "__import__": _safe_import,
+}
+
+namespace = {"__name__": "__main__", "__builtins__": _SAFE_BUILTINS}
 exec(compile(source, script_path, "exec"), namespace)
 obj = namespace.get("result")
 if obj is None:
@@ -357,13 +478,47 @@ def _write_temp_text(tmp_root, prefix, suffix, text):
     if tmp_root.is_symlink():
         raise CadError(403, "path_forbidden", "Temporary runtime directory must not be a symlink.")
     path = tmp_root / f".{prefix}-{uuid4().hex}{suffix}"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW_FLAG
     fd = os.open(path, flags, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(text)
         handle.flush()
         os.fsync(handle.fileno())
     return path
+
+
+def run_venv_mesh_evaluate(backend, template, params, venv_python, isolated_env, tmp_root, src_root, timeout_seconds=60):
+    """Run cadquery/manifold3d tessellation inside the isolated CadQuery venv."""
+    eval_script = (
+        "import json, sys\n"
+        "src_root, backend, template, params_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+        "sys.path.insert(0, src_root)\n"
+        "import mesh\n"
+        "params = json.loads(params_json)\n"
+        "fn = mesh.cadquery_mesh if backend == 'cadquery' else mesh.manifold_mesh\n"
+        "geom = fn(template, params)\n"
+        "print(json.dumps({'vertices': geom.vertices, 'faces': geom.faces}))\n"
+    )
+    runner_tmp = _write_temp_text(tmp_root, "mesh-eval", ".py", eval_script)
+    try:
+        proc = _run_subprocess_bounded(
+            [str(venv_python), str(runner_tmp), str(src_root), backend, template, json.dumps(params)],
+            cwd=tmp_root,
+            env=isolated_env,
+            timeout_seconds=timeout_seconds,
+        )
+    finally:
+        try:
+            runner_tmp.unlink()
+        except FileNotFoundError:
+            pass
+    if proc.returncode != 0:
+        raise RuntimeError(_truncate_text(proc.stderr or proc.stdout, 600))
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    result_mesh = Mesh()
+    result_mesh.vertices = [tuple(float(v) for v in pt) for pt in payload["vertices"]]
+    result_mesh.faces = [tuple(int(i) for i in f) for f in payload["faces"]]
+    return result_mesh
 
 
 def cadquery_execute(part, args, data_dir, workspace_root, venv_python, isolated_env, tmp_root):
@@ -387,14 +542,11 @@ def cadquery_execute(part, args, data_dir, workspace_root, venv_python, isolated
     runner_tmp = _write_temp_text(tmp_root, "cq-runner", ".py", _CADQUERY_RUNNER)
     try:
         try:
-            proc = subprocess.run(
+            proc = _run_subprocess_bounded(
                 [str(venv_python), str(runner_tmp), str(script_tmp), str(output_path), fmt],
-                cwd=str(output_path.parent),
+                cwd=output_path.parent,
                 env=isolated_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                shell=False,
+                timeout_seconds=timeout_seconds,
             )
         except subprocess.TimeoutExpired as exc:
             raise CadError(

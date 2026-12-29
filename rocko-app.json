@@ -2,7 +2,7 @@
   "schema_version": 1,
   "app_id": "rocko-cad-studio",
   "name": "Rocko CAD Studio",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Parametric mechanical CAD and 3D printing workbench with 1-click OpenSCAD, CadQuery, and FreeCAD engines.",
   "tier": 2,
   "isolate_from_shared": true,
@@ -1397,6 +1397,7 @@
       "handler": "python",
       "permissions": [
         "data.read",
+        "data.write",
         "workspace.write"
       ],
       "input_schema": {
@@ -1746,6 +1747,7 @@
       "handler": "python",
       "permissions": [
         "data.read",
+        "data.write",
         "workspace.write"
       ],
       "input_schema": {

@@ -1320,7 +1320,7 @@ export function createCadStudioApp(doc = document, win = window) {
               disabled: busy,
               dataset: { engineInstall: eng.key },
               text: eng.ready ? 'Reinstall' : 'Install',
-              onClick: () => installCadEngine(eng.key),
+              onClick: () => installCadEngine(eng.key, Boolean(eng.ready)),
             }),
             el('button', {
               type: 'button',
@@ -1416,7 +1416,7 @@ export function createCadStudioApp(doc = document, win = window) {
   }
 
   /* =======================================================================
-   * Bound Tool Actions (All 10 Required Tools over rocko-app-bridge v1)
+   * Bound Tool Actions (All 15 Required Tools over rocko-app-bridge v1)
    * ======================================================================= */
 
   async function probeRuntimeStatus() {
@@ -1436,7 +1436,7 @@ export function createCadStudioApp(doc = document, win = window) {
     }
   }
 
-  async function installCadEngine(backend) {
+  async function installCadEngine(backend, force = false) {
     const accepted = Boolean(dom.engineAcceptLicense && dom.engineAcceptLicense.checked);
     if (isStandalonePreview()) {
       renderEngineOutput(
@@ -1451,11 +1451,13 @@ export function createCadStudioApp(doc = document, win = window) {
     }
     state.engineBusy = backend;
     renderRuntimeStatusCard(state.runtimeInfo);
-    renderEngineOutput([`Installing ${backend} into data/runtime/${backend}...`], 'info');
+    renderEngineOutput([`${force ? 'Reinstalling' : 'Installing'} ${backend} into data/runtime/${backend}...`], 'info');
     try {
+      const installArgs = { backend, accept_license: accepted };
+      if (force) installArgs.force = true;
       const res = await bridge.invoke(
         'backend_install',
-        { backend, accept_license: accepted },
+        installArgs,
         { timeoutMs: 600000 }
       );
       const lines = [
@@ -1805,11 +1807,15 @@ export function createCadStudioApp(doc = document, win = window) {
     if (!partId) return;
 
     try {
-      const res = await bridge.invoke('script_save', {
+      const saveArgs = {
         part_id: partId,
         script: scriptText,
         expected_sha256: state.expectedSha256,
-      });
+      };
+      if (Number.isInteger(state.revision) && state.revision >= 1) {
+        saveArgs.expected_revision = state.revision;
+      }
+      const res = await bridge.invoke('script_save', saveArgs);
 
       state.savedScript = scriptText;
       const returnedPart = isPlainObject(res?.part) ? res.part : {};

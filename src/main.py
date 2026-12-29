@@ -1,6 +1,7 @@
 """Tier 2 tool entrypoint for Rocko CAD Studio."""
 
 import ast
+import builtins
 import hashlib
 from importlib.util import find_spec
 import json
@@ -24,7 +25,7 @@ import storage
 from storage import CadError
 
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 DB_PATH = SRC_ROOT.parent / "data" / storage.DB_NAME
 RESPONSE_LIMIT = 35_800
 SCRIPT_LIMIT = 8_192
@@ -195,6 +196,21 @@ SAFE_NAMES = {
     "abs", "all", "any", "bool", "dict", "enumerate", "float", "int", "len", "list", "max",
     "min", "range", "round", "set", "sum", "tuple", "zip",
 }
+SAFE_CONSTANTS = {"True", "False", "None"}
+FORBIDDEN_NAMES = (set(dir(builtins)) - SAFE_NAMES - SAFE_CONSTANTS) | {
+    "exec", "eval", "compile", "__import__", "open", "getattr", "setattr", "delattr",
+    "hasattr", "globals", "locals", "vars", "type", "object", "input", "breakpoint",
+    "dir", "id", "super", "classmethod", "staticmethod", "property", "__build_class__",
+    "__builtins__", "__loader__", "__spec__", "memoryview", "exit", "quit", "help",
+    "print", "repr", "ascii", "chr", "ord", "format", "isinstance", "issubclass", "callable",
+}
+_DISALLOWED_NODES = tuple(
+    node_cls for node_cls in (
+        ast.ClassDef, ast.AsyncFunctionDef, ast.Await, ast.AsyncFor, ast.AsyncWith,
+        ast.Lambda, ast.Yield, ast.YieldFrom, ast.Global, ast.Nonlocal,
+        ast.Delete, ast.With, ast.Try, getattr(ast, "TryStar", None), ast.Raise,
+    ) if node_cls is not None
+)
 SAFE_ATTRIBUTES = {
     "Assembly", "Color", "Compound", "Location", "Plane", "Sketch", "Solid", "Vector", "Workplane",
     "add", "arc", "box", "cboreHole", "center", "chamfer", "circle", "clean", "close", "combine",
@@ -223,30 +239,59 @@ def check_script(source):
         raise CadError(400, "invalid_script", f"Invalid Python syntax{where}.") from exc
 
     allowed_calls = set(SAFE_NAMES)
+    top_level_nodes = set(tree.body)
+
     for node in ast.walk(tree):
+        if isinstance(node, _DISALLOWED_NODES):
+            raise CadError(400, "unsafe_script", f"Python construct '{type(node).__name__}' is outside the modeling subset.")
+        if getattr(node, "decorator_list", None):
+            raise CadError(400, "unsafe_script", "Decorators are outside the modeling subset.")
         if isinstance(node, ast.Import):
-            if any(alias.name not in SAFE_MODULES for alias in node.names):
-                raise CadError(400, "unsafe_script", "Only CadQuery and math imports are allowed.")
+            for alias in node.names:
+                if alias.name not in SAFE_MODULES:
+                    raise CadError(400, "unsafe_script", "Only CadQuery and math imports are allowed.")
+                bound = alias.asname or alias.name
+                if bound.startswith("_") or bound in FORBIDDEN_NAMES or bound in SAFE_NAMES:
+                    raise CadError(400, "unsafe_script", "Import aliases cannot shadow Python builtins or private names.")
         elif isinstance(node, ast.ImportFrom):
             if (node.level or node.module not in SAFE_MODULES
                     or any(alias.name not in SAFE_ATTRIBUTES for alias in node.names)):
                 raise CadError(400, "unsafe_script", "Only recognized CadQuery and math imports are allowed.")
-            allowed_calls.update(alias.asname or alias.name for alias in node.names)
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                if bound.startswith("_") or bound in FORBIDDEN_NAMES or bound in SAFE_NAMES:
+                    raise CadError(400, "unsafe_script", "Import aliases cannot shadow Python builtins or private names.")
+                if node in top_level_nodes:
+                    allowed_calls.add(bound)
         elif isinstance(node, ast.FunctionDef):
-            allowed_calls.add(node.name)
+            if node.name.startswith("_") or node.name in FORBIDDEN_NAMES or node.name in SAFE_NAMES:
+                raise CadError(400, "unsafe_script", "Function names cannot shadow Python builtins or private names.")
+            if node in top_level_nodes:
+                allowed_calls.add(node.name)
+        elif isinstance(node, ast.arg):
+            if node.arg.startswith("_") or node.arg in FORBIDDEN_NAMES:
+                raise CadError(400, "unsafe_script", "Private or builtin parameter names are outside the modeling subset.")
+
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr not in SAFE_ATTRIBUTES:
-            raise CadError(400, "unsafe_script", "Attribute access is limited to modeling and math operations.")
-        if isinstance(node, ast.Name) and node.id.startswith("_"):
-            raise CadError(400, "unsafe_script", "Private Python names are outside the modeling subset.")
-        if isinstance(node, ast.Call):
+        if isinstance(node, ast.Attribute):
+            if node.attr.startswith("_") or node.attr not in SAFE_ATTRIBUTES:
+                raise CadError(400, "unsafe_script", "Attribute access is limited to modeling and math operations.")
+        elif isinstance(node, ast.Name):
+            if node.id.startswith("_") or node.id in FORBIDDEN_NAMES:
+                raise CadError(400, "unsafe_script", "Private or builtin Python names are outside the modeling subset.")
+        elif isinstance(node, ast.Subscript):
+            if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str) and node.slice.value.startswith("_"):
+                raise CadError(400, "unsafe_script", "Private subscript access is outside the modeling subset.")
+        elif isinstance(node, ast.Call):
             target = node.func
             if not (isinstance(target, ast.Attribute) or
-                    (isinstance(target, ast.Name) and target.id in allowed_calls)):
+                    (isinstance(target, ast.Name) and target.id in allowed_calls and target.id not in FORBIDDEN_NAMES)):
                 raise CadError(400, "unsafe_script", "Calls are limited to recognized modeling operations.")
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             if re.search(r"(?i)(?:[a-z]:[/\\]|https?://|file://)", node.value):
                 raise CadError(400, "unsafe_script", "Drive paths and URLs are outside the modeling subset.")
+            if re.fullmatch(r"__[A-Za-z0-9_]+__", node.value):
+                raise CadError(400, "unsafe_script", "Dunder identifiers are outside the modeling subset.")
 
 
 def script_save(args, context):
@@ -269,18 +314,36 @@ def mesh_evaluate(args, context):
     backend = args.get("backend", "stdlib")
     if backend == "auto":
         backend = "stdlib"
+    base_dir = None
     if backend != "stdlib":
         if context.get("read_only") is True:
             raise CadError(403, "read_only", "Use the stdlib backend for read-only mesh evaluation.")
-        if not backend_status(data_root(context))[backend]:
+        base_dir = data_root(context)
+        if not backend_status(base_dir)[backend]:
             raise CadError(503, "backend_unavailable", f"The optional {backend} backend is unavailable.")
     part = load_part(args, context)
-    evaluator = {"stdlib": mesh.tessellate, "cadquery": mesh.cadquery_mesh,
-                 "manifold3d": mesh.manifold_mesh}[backend]
     try:
-        geometry = evaluator(part["template"], part["params"])
+        if backend == "stdlib":
+            geometry = mesh.tessellate(part["template"], part["params"])
+        else:
+            host_spec = None
+            try:
+                host_spec = find_spec(backend)
+            except (ImportError, ValueError):
+                host_spec = None
+            if host_spec is not None:
+                evaluator = {"cadquery": mesh.cadquery_mesh, "manifold3d": mesh.manifold_mesh}[backend]
+                geometry = evaluator(part["template"], part["params"])
+            else:
+                venv_python = backends.resolve_cadquery_python(base_dir)
+                env, tmp_root, _ = backends.isolated_env(base_dir)
+                geometry = exports.run_venv_mesh_evaluate(
+                    backend, part["template"], part["params"], venv_python, env, tmp_root, SRC_ROOT
+                )
         if not geometry.faces:
             raise ValueError("Empty mesh")
+    except CadError:
+        raise
     except Exception as exc:
         raise CadError(422, "mesh_failed", f"{backend} could not tessellate the part.") from exc
 
@@ -374,7 +437,8 @@ def openscad_render_tool(args, context):
     check_revision(part, args)
     openscad_bin = backends.resolve_openscad_binary(base_dir)
     env, _, _ = backends.isolated_env(base_dir)
-    return exports.openscad_render(part, args, base_dir, context.get("workspace_root"), openscad_bin, env)
+    with backends.backend_busy_lock(base_dir, "openscad", "render"):
+        return exports.openscad_render(part, args, base_dir, context.get("workspace_root"), openscad_bin, env)
 
 
 def cadquery_execute_tool(args, context):
@@ -384,7 +448,8 @@ def cadquery_execute_tool(args, context):
     check_script(part["script"])
     venv_python = backends.resolve_cadquery_python(base_dir)
     env, tmp_root, _ = backends.isolated_env(base_dir)
-    return exports.cadquery_execute(part, args, base_dir, context.get("workspace_root"), venv_python, env, tmp_root)
+    with backends.backend_busy_lock(base_dir, "cadquery", "execute"):
+        return exports.cadquery_execute(part, args, base_dir, context.get("workspace_root"), venv_python, env, tmp_root)
 
 
 def preflight(args, context):

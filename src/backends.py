@@ -1,12 +1,15 @@
 """Opt-in local CAD engine installer, manager, and runtime detector."""
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import hmac
 from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -21,11 +24,25 @@ import zipfile
 from storage import CadError, absolute_path
 
 
+O_NOFOLLOW_FLAG = getattr(os, "O_NOFOLLOW", 0)
 MAX_DOWNLOAD_BYTES = 3 * 1024 * 1024 * 1024  # 3 GiB (>= 2 GiB for 732 MB FreeCAD AppImage)
 MAX_EXTRACT_BYTES = 5 * 1024 * 1024 * 1024   # 5 GiB (>= 4 GiB for >1.5 GB extracted AppImage)
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024           # 1 MiB streaming chunks
 OUTPUT_TEXT_LIMIT = 4000
 DEFAULT_INSTALL_TIMEOUT = 900
+
+ALLOWED_ENV_KEYS = frozenset({
+    "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+    "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "no_proxy",
+})
+WINDOWS_ALLOWED_ENV_KEYS = frozenset({
+    "SYSTEMROOT", "COMSPEC", "WINDIR", "PATHEXT",
+    "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
+})
+PINNED_APPIMAGE_SHA256 = {}
 
 ALLOWED_DOWNLOAD_HOSTS = frozenset({
     "api.github.com",
@@ -142,6 +159,102 @@ def runtime_paths(data_dir, backend=None):
     return runtime_root, tmp_root, backend_dir
 
 
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+            if handle:
+                ctypes.windll.kernel32.CloseHandle(handle)
+                return True
+            return False
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _lock_path(backend_dir):
+    return backend_dir / ".active.lock"
+
+
+def _active_backend_lock(backend_dir):
+    lock_file = _lock_path(backend_dir)
+    if not lock_file.exists() or lock_file.is_symlink():
+        return None
+    try:
+        data = json.loads(lock_file.read_text(encoding="utf-8"))
+        pid = int(data.get("pid", 0))
+    except (OSError, ValueError, TypeError):
+        return None
+    if _pid_alive(pid):
+        return data
+    try:
+        lock_file.unlink()
+    except OSError:
+        pass
+    return None
+
+
+@contextmanager
+def backend_busy_lock(data_dir, backend, operation):
+    _, _, backend_dir = runtime_paths(data_dir, backend)
+    backend_dir.mkdir(parents=True, exist_ok=True)
+    lock_file = _lock_path(backend_dir)
+    _assert_not_symlink(lock_file, "backend lock file")
+    payload = json.dumps({"pid": os.getpid(), "operation": operation, "started_at": _now_iso()}).encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW_FLAG
+    for attempt in range(2):
+        try:
+            fd = os.open(lock_file, flags, 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+            break
+        except FileExistsError:
+            active = _active_backend_lock(backend_dir)
+            if active is not None:
+                raise CadError(
+                    409,
+                    "backend_busy",
+                    f"Backend '{backend}' is busy with '{active.get('operation', 'job')}' (pid {active.get('pid')}).",
+                    backend=backend,
+                )
+            if attempt == 1:
+                raise CadError(409, "backend_busy", f"Backend '{backend}' is currently busy.", backend=backend)
+    try:
+        yield lock_file
+    finally:
+        try:
+            current = json.loads(lock_file.read_text(encoding="utf-8"))
+            if int(current.get("pid", 0)) == os.getpid():
+                lock_file.unlink()
+        except (OSError, ValueError, TypeError):
+            pass
+
+
+def _venv_python_candidates(venv_dir):
+    if os.name == "nt":
+        return (venv_dir / "Scripts" / "python.exe", venv_dir / "bin" / "python")
+    return (venv_dir / "bin" / "python", venv_dir / "Scripts" / "python.exe")
+
+
+def _find_venv_python(venv_dir):
+    for candidate in _venv_python_candidates(venv_dir):
+        if candidate.exists():
+            return candidate
+    return _venv_python_candidates(venv_dir)[0]
+
+
 def isolated_env(data_dir, extra=None):
     runtime_root, tmp_root, _ = runtime_paths(data_dir)
     runtime_root.mkdir(parents=True, exist_ok=True)
@@ -151,12 +264,19 @@ def isolated_env(data_dir, extra=None):
         "xdg_cache": tmp_root / "cache",
         "xdg_config": tmp_root / "config",
         "pycache": tmp_root / "pycache",
+        "home": tmp_root / "home",
     }
     for subdir in subdirs.values():
         _assert_not_symlink(subdir, subdir.name)
         subdir.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
+    allowed_keys = set(ALLOWED_ENV_KEYS)
+    if os.name == "nt":
+        allowed_keys.update(WINDOWS_ALLOWED_ENV_KEYS)
+    env = {k: v for k, v in os.environ.items() if k in allowed_keys}
+    if "PATH" not in env:
+        env["PATH"] = os.defpath
     env.update({
+        "HOME": str(subdirs["home"]),
         "TMPDIR": str(tmp_root),
         "TEMP": str(tmp_root),
         "TMP": str(tmp_root),
@@ -166,6 +286,7 @@ def isolated_env(data_dir, extra=None):
         "XDG_CONFIG_HOME": str(subdirs["xdg_config"]),
         "PYTHONPYCACHEPREFIX": str(subdirs["pycache"]),
         "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
     })
     if extra:
         env.update(extra)
@@ -178,7 +299,7 @@ def _write_json_atomic(path, payload):
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
     tmp_path = path.parent / (".install-" + uuid4().hex + ".tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW_FLAG
     fd = os.open(tmp_path, flags, 0o600)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -233,7 +354,7 @@ def _fetch_json(url, timeout=30):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Rocko-CAD-Studio/0.3.0",
+            "User-Agent": "Rocko-CAD-Studio/0.3.1",
             "Accept": "application/vnd.github+json",
         },
     )
@@ -249,6 +370,79 @@ def _fetch_json(url, timeout=30):
         raise CadError(502, "download_failed", f"Invalid JSON received from {url}.") from exc
 
 
+def _fetch_text(url, timeout=30, max_bytes=262144):
+    _validate_download_url(url)
+    req = urllib.request.Request(url, headers={"User-Agent": "Rocko-CAD-Studio/0.3.1"})
+    opener = _http_opener()
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read(max_bytes + 1)
+    except urllib.error.URLError as exc:
+        raise CadError(502, "download_failed", f"Failed to fetch checksum metadata from {url}: {exc}") from exc
+    if len(raw) > max_bytes:
+        raise CadError(413, "download_too_large", "Checksum file exceeded maximum allowed size.")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _parse_sha256_text(text, asset_name):
+    target_lower = asset_name.lower()
+    fallback_hex = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = re.match(r"^([0-9a-fA-F]{64})(?:\s+\*?(.+))?$", line)
+        if not match:
+            continue
+        digest = match.group(1).lower()
+        filename = (match.group(2) or "").strip()
+        if filename:
+            if Path(filename).name.lower() == target_lower:
+                return digest
+        elif fallback_hex is None:
+            fallback_hex = digest
+    return fallback_hex
+
+
+def _extract_release_sha256(release_data, asset_name, timeout=30):
+    if asset_name in PINNED_APPIMAGE_SHA256:
+        return PINNED_APPIMAGE_SHA256[asset_name].lower()
+    releases = release_data if isinstance(release_data, list) else ([release_data] if isinstance(release_data, dict) else [])
+    target_lower = asset_name.lower()
+    checksum_urls = []
+    for release in releases:
+        if not isinstance(release, dict):
+            continue
+        assets = release.get("assets") or []
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "")
+            low = name.lower()
+            if low == target_lower:
+                digest_field = str(asset.get("digest") or "").strip().lower()
+                if digest_field.startswith("sha256:") and re.fullmatch(r"sha256:[0-9a-f]{64}", digest_field):
+                    return digest_field.split(":", 1)[1]
+                sha_field = str(asset.get("sha256") or "").strip().lower()
+                if re.fullmatch(r"[0-9a-f]{64}", sha_field):
+                    return sha_field
+            url = str(asset.get("browser_download_url") or "")
+            if url and (
+                low.startswith(target_lower) and any(tag in low for tag in (".sha256", "sha256.txt", "-sha256"))
+                or low in ("sha256sums", "sha256sums.txt", "checksums.txt")
+            ):
+                checksum_urls.append(url)
+    for url in checksum_urls:
+        try:
+            text = _fetch_text(url, timeout=timeout)
+        except CadError:
+            continue
+        parsed = _parse_sha256_text(text, asset_name)
+        if parsed:
+            return parsed
+    return None
+
+
 def _download_file(url, dest_path, tmp_root, timeout=DEFAULT_INSTALL_TIMEOUT, max_bytes=MAX_DOWNLOAD_BYTES):
     _validate_download_url(url)
     _assert_not_symlink(dest_path.parent, "download destination directory")
@@ -257,7 +451,7 @@ def _download_file(url, dest_path, tmp_root, timeout=DEFAULT_INSTALL_TIMEOUT, ma
     tmp_file = tmp_root / (".dl-" + uuid4().hex + ".part")
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Rocko-CAD-Studio/0.3.0"},
+        headers={"User-Agent": "Rocko-CAD-Studio/0.3.1"},
     )
     opener = _http_opener()
     digest = hashlib.sha256()
@@ -271,7 +465,7 @@ def _download_file(url, dest_path, tmp_root, timeout=DEFAULT_INSTALL_TIMEOUT, ma
                     "download_too_large",
                     f"Release asset exceeds maximum allowed download size ({max_bytes} bytes).",
                 )
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW_FLAG
             fd = os.open(tmp_file, flags, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 while True:
@@ -452,7 +646,8 @@ def _safe_extract_archive(archive_path, extract_dir, max_bytes=MAX_EXTRACT_BYTES
     _assert_not_symlink(extract_dir, "extract directory")
     extract_dir.mkdir(parents=True, exist_ok=True)
     extract_resolved = extract_dir.resolve()
-    total = 0
+    declared_total = 0
+    actual_total = 0
     low = archive_path.name.lower()
     if low.endswith(".zip"):
         with zipfile.ZipFile(archive_path, "r") as zf:
@@ -460,8 +655,13 @@ def _safe_extract_archive(archive_path, extract_dir, max_bytes=MAX_EXTRACT_BYTES
                 member_name = info.filename.replace("\\", "/")
                 if member_name.startswith("/") or ".." in Path(member_name).parts or ":" in member_name:
                     raise CadError(403, "unsafe_archive", f"Unsafe archive entry: {member_name}")
-                total += info.file_size
-                if total > max_bytes:
+                unix_mode = (info.external_attr >> 16) & 0o170000
+                if unix_mode == stat.S_IFLNK:
+                    raise CadError(403, "unsafe_archive", f"Symlink entry forbidden in archive: {member_name}")
+                if unix_mode and unix_mode not in (stat.S_IFREG, stat.S_IFDIR):
+                    raise CadError(403, "unsafe_archive", f"Unsupported file type in archive: {member_name}")
+                declared_total += max(0, info.file_size)
+                if declared_total > max_bytes:
                     raise CadError(413, "extract_too_large", "Archive exceeds maximum extraction size.")
                 dest = (extract_dir / member_name).resolve()
                 if not dest.is_relative_to(extract_resolved):
@@ -470,25 +670,36 @@ def _safe_extract_archive(archive_path, extract_dir, max_bytes=MAX_EXTRACT_BYTES
                     dest.mkdir(parents=True, exist_ok=True)
                 else:
                     dest.parent.mkdir(parents=True, exist_ok=True)
+                    _assert_not_symlink(dest, member_name)
                     with zf.open(info, "r") as src, open(dest, "wb") as dst:
-                        shutil.copyfileobj(src, dst, DOWNLOAD_CHUNK_BYTES)
+                        while True:
+                            chunk = src.read(DOWNLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            actual_total += len(chunk)
+                            if actual_total > max_bytes:
+                                raise CadError(413, "extract_too_large", "Archive exceeds maximum extraction size.")
+                            dst.write(chunk)
     else:
         with tarfile.open(archive_path, "r:*") as tf:
             for member in tf.getmembers():
                 member_name = member.name.replace("\\", "/")
                 if member_name.startswith("/") or ".." in Path(member_name).parts or ":" in member_name:
                     raise CadError(403, "unsafe_archive", f"Unsafe archive entry: {member_name}")
+                if member.isdev() or member.isfifo():
+                    raise CadError(403, "unsafe_archive", f"Special device entry forbidden in archive: {member_name}")
                 if member.issym() or member.islnk():
                     link_target = (extract_dir / Path(member_name).parent / member.linkname).resolve()
                     if not link_target.is_relative_to(extract_resolved):
                         raise CadError(403, "unsafe_archive", f"Archive link escapes target directory: {member_name}")
-                total += max(0, member.size)
-                if total > max_bytes:
+                declared_total += max(0, member.size)
+                if declared_total > max_bytes:
                     raise CadError(413, "extract_too_large", "Archive exceeds maximum extraction size.")
                 dest = (extract_dir / member_name).resolve()
                 if not dest.is_relative_to(extract_resolved):
                     raise CadError(403, "unsafe_archive", "Archive entry escapes extraction directory.")
             tf.extractall(extract_dir, filter="data")
+        _check_extracted_size(extract_dir, max_bytes)
 
 
 def _locate_extracted_binary(root_dir, names, backend_dir):
@@ -548,7 +759,7 @@ def _write_exec_wrapper(bin_path, target_bin, appdir=None):
         bin_path.unlink()
     lines = ["#!/bin/sh", "set -e"]
     if appdir is not None:
-        lines.append(f'export APPDIR="{appdir}"')
+        lines.append(f"export APPDIR={shlex.quote(str(appdir))}")
         lib_dirs = [
             str(appdir / "usr" / "lib"),
             str(appdir / "usr" / "lib" / "x86_64-linux-gnu"),
@@ -556,9 +767,11 @@ def _write_exec_wrapper(bin_path, target_bin, appdir=None):
         ]
         existing_libs = ":".join(d for d in lib_dirs if Path(d).is_dir())
         if existing_libs:
-            lines.append(f'export LD_LIBRARY_PATH="{existing_libs}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"')
-    lines.append(f'exec "{target_bin}" "$@"')
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            lines.append(
+                f'export LD_LIBRARY_PATH={shlex.quote(existing_libs)}"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"'
+            )
+    lines.append(f'exec {shlex.quote(str(target_bin))} "$@"')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW_FLAG
     fd = os.open(bin_path, flags, 0o755)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
@@ -582,9 +795,9 @@ def _install_cadquery(args, data_dir, timeout_seconds):
     allow_fallback = args.get("allow_fallback", True)
     force = bool(args.get("force", False))
 
-    venv_python = venv_dir / "bin" / "python"
     if force and venv_dir.exists():
         shutil.rmtree(venv_dir)
+    venv_python = _find_venv_python(venv_dir)
 
     if not venv_python.exists():
         try:
@@ -599,6 +812,7 @@ def _install_cadquery(args, data_dir, timeout_seconds):
             )
         except subprocess.TimeoutExpired as exc:
             raise CadError(504, "install_timeout", "Timed out creating isolated CadQuery venv.") from exc
+        venv_python = _find_venv_python(venv_dir)
         if proc.returncode != 0 or not venv_python.exists():
             raise CadError(
                 500,
@@ -792,12 +1006,29 @@ def _install_appimage_backend(backend, args, data_dir, timeout_seconds):
     if backend == "freecad":
         release_data = _fetch_json(meta["releases_api_url"], timeout=min(timeout_seconds, 60))
         asset_name, download_url, tag_name = select_freecad_asset(release_data)
+        expected_sha256 = _extract_release_sha256(release_data, asset_name, timeout=min(timeout_seconds, 30))
     else:
         try:
             releases_data = _fetch_json(meta["releases_api_url"], timeout=min(timeout_seconds, 60))
         except CadError:
             releases_data = []
         asset_name, download_url, tag_name = select_openscad_asset(releases_data)
+        expected_sha256 = _extract_release_sha256(releases_data, asset_name, timeout=min(timeout_seconds, 30))
+        if expected_sha256 is None and download_url.startswith("https://files.openscad.org/"):
+            try:
+                sha_text = _fetch_text(download_url + ".sha256", timeout=min(timeout_seconds, 30))
+                expected_sha256 = _parse_sha256_text(sha_text, asset_name)
+            except CadError:
+                expected_sha256 = None
+
+    if not expected_sha256:
+        raise CadError(
+            502,
+            "checksum_missing",
+            f"Refusing to execute unverified {meta['name']} release asset '{asset_name}' without a published SHA-256 digest.",
+            asset_name=asset_name,
+            download_url=download_url,
+        )
 
     asset_path = backend_dir / asset_name
     _assert_not_symlink(asset_path, asset_name)
@@ -808,6 +1039,19 @@ def _install_appimage_backend(backend, args, data_dir, timeout_seconds):
         timeout=timeout_seconds,
         max_bytes=MAX_DOWNLOAD_BYTES,
     )
+    if not hmac.compare_digest(asset_sha256.lower(), expected_sha256.lower()):
+        try:
+            asset_path.unlink()
+        except FileNotFoundError:
+            pass
+        raise CadError(
+            502,
+            "checksum_mismatch",
+            f"SHA-256 verification failed for {asset_name}; downloaded artifact was deleted.",
+            asset_name=asset_name,
+            expected_sha256=expected_sha256.lower(),
+            actual_sha256=asset_sha256.lower(),
+        )
 
     notes = []
     source_kind = "appimage"
@@ -901,6 +1145,7 @@ def _install_appimage_backend(backend, args, data_dir, timeout_seconds):
         "download_url": download_url,
         "size_bytes": size_bytes,
         "sha256": asset_sha256,
+        "sha256_verified": True,
         "version": version_text,
         "verified": True,
     }
@@ -920,6 +1165,7 @@ def _install_appimage_backend(backend, args, data_dir, timeout_seconds):
         "license": meta["license"],
         "license_accepted": True,
         "sha256": asset_sha256,
+        "sha256_verified": True,
         "download_url": download_url,
         "verified": True,
         "notes": notes,
@@ -944,9 +1190,10 @@ def backend_install(args, data_dir):
             license_url=meta["license_url"],
         )
     timeout_seconds = int(args.get("timeout_seconds", DEFAULT_INSTALL_TIMEOUT))
-    if backend == "cadquery":
-        return _install_cadquery(args, data_dir, timeout_seconds)
-    return _install_appimage_backend(backend, args, data_dir, timeout_seconds)
+    with backend_busy_lock(data_dir, backend, "install"):
+        if backend == "cadquery":
+            return _install_cadquery(args, data_dir, timeout_seconds)
+        return _install_appimage_backend(backend, args, data_dir, timeout_seconds)
 
 
 def backend_remove(args, data_dir):
@@ -955,6 +1202,14 @@ def backend_remove(args, data_dir):
         raise CadError(400, "unknown_backend", f"Unsupported CAD backend: {backend}")
     meta = BACKEND_CATALOG[backend]
     _, _, backend_dir = runtime_paths(data_dir, backend)
+    active = _active_backend_lock(backend_dir)
+    if active is not None:
+        raise CadError(
+            409,
+            "backend_busy",
+            f"Cannot remove '{backend}' while '{active.get('operation', 'job')}' is active (pid {active.get('pid')}).",
+            backend=backend,
+        )
     removed = False
     if backend_dir.exists():
         _assert_not_symlink(backend_dir, f"runtime/{backend}")
@@ -998,7 +1253,7 @@ def _detect_cadquery(data_dir):
     _, _, backend_dir = runtime_paths(data_dir, "cadquery")
     receipt, receipt_path = _read_receipt(backend_dir)
     venv_dir = backend_dir / "venv"
-    venv_python = venv_dir / "bin" / "python"
+    venv_python = _find_venv_python(venv_dir)
     base_info = {
         "backend": "cadquery",
         "name": meta["name"],
@@ -1049,6 +1304,15 @@ def _detect_cadquery(data_dir):
     return base_info
 
 
+def _is_expected_cli_name(exec_path, which_names):
+    name = Path(exec_path).name
+    allowed = set(which_names)
+    if os.name == "nt":
+        allowed_lower = {n.lower() for n in allowed} | {n.lower() + ".exe" for n in allowed}
+        return name.lower() in allowed_lower
+    return name in allowed
+
+
 def _detect_cli_engine(backend, data_dir):
     meta = BACKEND_CATALOG[backend]
     _, _, backend_dir = runtime_paths(data_dir, backend)
@@ -1080,7 +1344,13 @@ def _detect_cli_engine(backend, data_dir):
         return base_info
     if receipt and receipt.get("source") == "system_path":
         exec_path = receipt.get("executable")
-        if exec_path and not _is_c_drive_path(exec_path) and Path(exec_path).exists():
+        if (
+            exec_path
+            and not _is_c_drive_path(exec_path)
+            and _is_expected_cli_name(exec_path, meta["which_names"])
+            and Path(exec_path).is_file()
+            and not _is_c_drive_path(Path(exec_path).resolve())
+        ):
             base_info.update({
                 "ready": True,
                 "installed": True,
@@ -1130,10 +1400,13 @@ def resolve_openscad_binary(data_dir):
 def resolve_cadquery_python(data_dir):
     _, _, backend_dir = runtime_paths(data_dir, "cadquery")
     venv_dir = backend_dir / "venv"
-    venv_python = venv_dir / "bin" / "python"
     _assert_not_symlink(venv_dir, "cadquery venv")
     if venv_dir.exists():
-        _assert_not_symlink(venv_dir / "bin", "cadquery venv bin")
+        for subdir_name in ("bin", "Scripts"):
+            subdir = venv_dir / subdir_name
+            if subdir.exists():
+                _assert_not_symlink(subdir, f"cadquery venv {subdir_name}")
+        venv_python = _find_venv_python(venv_dir)
         if venv_python.exists():
             resolved = venv_python.resolve()
             if _is_c_drive_path(resolved):

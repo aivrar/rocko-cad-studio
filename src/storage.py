@@ -2,7 +2,9 @@
 
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
+import re
 import sqlite3
 
 
@@ -21,6 +23,12 @@ class CadError(Exception):
         self.details = details
 
 
+def paths_equal(left, right):
+    if os.name == "nt":
+        return os.path.normcase(str(left)) == os.path.normcase(str(right))
+    return left == right
+
+
 def clean_path(value):
     if not isinstance(value, (str, Path)):
         raise CadError(400, "invalid_path", "A local path is required.")
@@ -28,16 +36,32 @@ def clean_path(value):
     if not raw or len(raw.encode("utf-8")) > 1024 or any(ord(c) < 32 for c in raw):
         raise CadError(400, "invalid_path", "The path is empty, too long, or contains control characters.")
     raw = raw.replace("\\", "/")
-    if raw[:3].lower() == "e:/":
-        raw = "/mnt/e/" + raw[3:]
-    if ":" in raw or raw.startswith("//") or "~" in raw:
+    if raw.startswith("//") or "~" in raw:
+        raise CadError(403, "path_forbidden", "Use a local path under an allowed root.")
+    is_windows = os.name == "nt"
+    drive_match = re.match(r"^([A-Za-z]):(/.*|$)", raw)
+    if drive_match:
+        drive = drive_match.group(1).lower()
+        rest = drive_match.group(2)
+        if drive == "c" or not rest.startswith("/"):
+            raise CadError(403, "path_forbidden", "Use a local path under an allowed root.")
+        if is_windows:
+            raw = f"{drive.upper()}:{rest}"
+        else:
+            raw = f"/mnt/{drive}{rest}"
+    colon_check = raw[2:] if (is_windows and drive_match) else raw
+    if ":" in colon_check:
+        raise CadError(403, "path_forbidden", "Use a local path under an allowed root.")
+    raw_lower = raw.lower()
+    if raw_lower == "/mnt/c" or raw_lower.startswith("/mnt/c/"):
         raise CadError(403, "path_forbidden", "Use a local path under an allowed root.")
     path = Path(raw)
     if tuple(part.lower() for part in path.parts[:3]) == ("/", "mnt", "c"):
         raise CadError(403, "path_forbidden", "Use a local path under an allowed root.")
-    for segment in path.parts:
+    start_index = 1 if (path.drive or path.root) else 0
+    for segment in path.parts[start_index:]:
         name = segment.lower().rstrip(" .")
-        if (segment == ".." or (name != "/" and (not name or name != segment.lower()))
+        if (segment == ".." or not name or name != segment.lower()
                 or name in DENIED_NAMES or name.startswith((".env", "secrets.", "credentials."))):
             raise CadError(403, "path_forbidden", "The path contains a protected or unsafe component.")
     return path
@@ -52,7 +76,7 @@ def absolute_path(value):
 
 def database_path(value):
     path = absolute_path(value)
-    if path.name != DB_NAME or path.resolve() != path or path.is_symlink():
+    if path.name != DB_NAME or not paths_equal(path.resolve(), path) or path.is_symlink():
         raise CadError(403, "path_forbidden", "The database must use the app's local SQLite file.")
     for suffix in ("", "-journal", "-wal", "-shm"):
         candidate = path.with_name(path.name + suffix)
@@ -71,10 +95,13 @@ def database(path, *, write=False):
     if write:
         path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(path.as_uri() + ("?mode=rwc" if write else "?mode=ro"),
-                                 uri=True, timeout=3.0)
+                                 uri=True, timeout=30.0)
     try:
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 30000")
         if write:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("PRAGMA synchronous = NORMAL")
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS parts (

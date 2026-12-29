@@ -305,11 +305,13 @@ export function connect(appId = APP_ID, handlers = {}, env = {}) {
     }
   }
 
+  const MAX_IN_FLIGHT = 4;
+
   function drainQueue(nowOverride) {
     if (closed) return;
     let firstPass = true;
     pruneExpiredQueued(typeof nowOverride === 'number' ? nowOverride : Date.now());
-    while (!closed && ready && pending.size === 0 && invokeQueue.length > 0) {
+    while (!closed && ready && pending.size < MAX_IN_FLIGHT && invokeQueue.length > 0) {
       const job = invokeQueue.shift();
       if (job.settled) continue;
       clearJobTimer(job);
@@ -354,7 +356,6 @@ export function connect(appId = APP_ID, handlers = {}, env = {}) {
         }
         continue;
       }
-      break;
     }
   }
 

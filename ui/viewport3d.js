@@ -485,11 +485,12 @@ function mergeHoleIntoOuter(outer, hole) {
     const triB = [intersectX, hy];
     const triC = [p[0], p[1]];
     if (cross2D(triA[0], triA[1], triB[0], triB[1], triC[0], triC[1]) < 0) {
-      const tmpB = triB;
+      const tmpBx = triB[0];
+      const tmpBy = triB[1];
       triB[0] = triC[0];
       triB[1] = triC[1];
-      triC[0] = tmpB[0];
-      triC[1] = tmpB[1];
+      triC[0] = tmpBx;
+      triC[1] = tmpBy;
     }
     let minAngle = Infinity;
     let bestReflex = -1;

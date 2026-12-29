@@ -714,22 +714,67 @@ def tessellate(template, params):
 def cadquery_mesh(template, params):
     import cadquery as cq
 
-    solid = None
-    for feature in features(template, params):
-        origin = cq.Vector(*feature["origin_mm"])
-        if feature["type"] == "box":
-            primitive = cq.Solid.makeBox(*feature["size_mm"], origin)
-            if "fillet_radius_mm" in feature:
-                primitive = cq.Workplane(obj=primitive).edges("|Z").fillet(feature["fillet_radius_mm"]).val()
+    if template == "planetary_flange":
+        d = _planetary_flange_dims(params)
+        solid = cq.Solid.makeCylinder(d["r_flange"], d["h_flange"], cq.Vector(0, 0, 0))
+        solid = solid.fuse(
+            cq.Solid.makeCylinder(d["r_root"], d["z_fin_top"], cq.Vector(0, 0, 0))
+        )
+        solid = solid.fuse(
+            cq.Solid.makeCylinder(
+                d["r_upper_step"], d["z_step_top"] - d["z_fin_top"], cq.Vector(0, 0, d["z_fin_top"])
+            )
+        )
+        solid = solid.fuse(
+            cq.Solid.makeCylinder(
+                d["r_pilot"], d["height"] - d["z_step_top"], cq.Vector(0, 0, d["z_step_top"])
+            )
+        )
+        fin_len = d["fin_depth"] + 1.4
+        fin_h = d["z_fin_top"] - d["z_fin_bot"]
+        if hasattr(cq, "Workplane"):
+            fins = (
+                cq.Workplane("XY")
+                .workplane(offset=d["z_fin_bot"])
+                .polarArray(d["r_root"] + fin_len * 0.35, 0, 360, d["fin_count"])
+                .rect(fin_len, 3.4)
+                .extrude(fin_h)
+                .val()
+            )
+            solid = solid.fuse(fins)
         else:
-            primitive = cq.Solid.makeCylinder(feature["diameter_mm"] / 2,
-                                              feature["height_mm"], origin)
-        if solid is None:
-            solid = primitive
-        elif feature["operation"] == "cut":
-            solid = solid.cut(primitive)
-        else:
-            solid = solid.fuse(primitive)
+            for idx in range(d["fin_count"]):
+                angle = idx * math.tau / d["fin_count"]
+                cx = (d["r_root"] + fin_len * 0.35) * math.cos(angle)
+                cy = (d["r_root"] + fin_len * 0.35) * math.sin(angle)
+                fin = cq.Solid.makeBox(fin_len, 3.4, fin_h, cq.Vector(cx - fin_len / 2, cy - 1.7, d["z_fin_bot"]))
+                solid = solid.fuse(fin)
+        solid = solid.cut(
+            cq.Solid.makeCylinder(d["r_bore"], d["height"] + 0.2, cq.Vector(0, 0, -0.1))
+        )
+        for idx in range(d["bolt_holes"]):
+            angle = (idx + 0.5) * math.tau / d["bolt_holes"]
+            bx = d["r_bolt"] * math.cos(angle)
+            by = d["r_bolt"] * math.sin(angle)
+            hole = cq.Solid.makeCylinder(d["r_bolt_hole"], d["h_flange"] + 0.2, cq.Vector(bx, by, -0.1))
+            solid = solid.cut(hole)
+    else:
+        solid = None
+        for feature in features(template, params):
+            origin = cq.Vector(*feature["origin_mm"])
+            if feature["type"] == "box":
+                primitive = cq.Solid.makeBox(*feature["size_mm"], origin)
+                if "fillet_radius_mm" in feature:
+                    primitive = cq.Workplane(obj=primitive).edges("|Z").fillet(feature["fillet_radius_mm"]).val()
+            else:
+                primitive = cq.Solid.makeCylinder(feature["diameter_mm"] / 2,
+                                                  feature["height_mm"], origin)
+            if solid is None:
+                solid = primitive
+            elif feature["operation"] == "cut":
+                solid = solid.cut(primitive)
+            else:
+                solid = solid.fuse(primitive)
     points, faces = solid.clean().tessellate(0.05, 0.15)
     mesh = Mesh()
     for face in faces:
@@ -740,27 +785,56 @@ def cadquery_mesh(template, params):
 def manifold_mesh(template, params):
     import manifold3d as md
 
-    solid = None
-    for feature in features(template, params):
-        if "fillet_radius_mm" in feature:
-            w, d, h = feature["size_mm"]
-            r = feature["fillet_radius_mm"]
-            primitive = md.Manifold.cube((w - 2*r, d, h)).translate((r, 0, 0))
-            primitive += md.Manifold.cube((w, d - 2*r, h)).translate((0, r, 0))
-            for x, y in product((r, w-r), (r, d-r)):
-                primitive += md.Manifold.cylinder(h, r, circular_segments=48).translate((x, y, 0))
-        elif feature["type"] == "box":
-            primitive = md.Manifold.cube(feature["size_mm"])
-        else:
-            primitive = md.Manifold.cylinder(feature["height_mm"], feature["diameter_mm"] / 2,
-                                            circular_segments=48)
-        primitive = primitive.translate(feature["origin_mm"])
-        if solid is None:
-            solid = primitive
-        elif feature["operation"] == "cut":
-            solid -= primitive
-        else:
-            solid += primitive
+    if template == "planetary_flange":
+        d = _planetary_flange_dims(params)
+        solid = md.Manifold.cylinder(d["h_flange"], d["r_flange"], circular_segments=64)
+        solid += md.Manifold.cylinder(d["z_fin_top"], d["r_root"], circular_segments=64)
+        solid += md.Manifold.cylinder(
+            d["z_step_top"] - d["z_fin_top"], d["r_upper_step"], circular_segments=64
+        ).translate((0, 0, d["z_fin_top"]))
+        solid += md.Manifold.cylinder(
+            d["height"] - d["z_step_top"], d["r_pilot"], circular_segments=64
+        ).translate((0, 0, d["z_step_top"]))
+        fin_len = d["fin_depth"] + 1.4
+        fin_h = d["z_fin_top"] - d["z_fin_bot"]
+        base_fin = md.Manifold.cube((fin_len, 3.4, fin_h)).translate(
+            (d["r_root"] - 1.0, -1.7, d["z_fin_bot"])
+        )
+        for idx in range(d["fin_count"]):
+            deg = idx * 360.0 / d["fin_count"]
+            solid += base_fin.rotate((0.0, 0.0, deg))
+        solid -= md.Manifold.cylinder(d["height"] + 0.2, d["r_bore"], circular_segments=64).translate(
+            (0, 0, -0.1)
+        )
+        for idx in range(d["bolt_holes"]):
+            angle = (idx + 0.5) * math.tau / d["bolt_holes"]
+            bx = d["r_bolt"] * math.cos(angle)
+            by = d["r_bolt"] * math.sin(angle)
+            solid -= md.Manifold.cylinder(
+                d["h_flange"] + 0.2, d["r_bolt_hole"], circular_segments=32
+            ).translate((bx, by, -0.1))
+    else:
+        solid = None
+        for feature in features(template, params):
+            if "fillet_radius_mm" in feature:
+                w, d, h = feature["size_mm"]
+                r = feature["fillet_radius_mm"]
+                primitive = md.Manifold.cube((w - 2*r, d, h)).translate((r, 0, 0))
+                primitive += md.Manifold.cube((w, d - 2*r, h)).translate((0, r, 0))
+                for x, y in product((r, w-r), (r, d-r)):
+                    primitive += md.Manifold.cylinder(h, r, circular_segments=48).translate((x, y, 0))
+            elif feature["type"] == "box":
+                primitive = md.Manifold.cube(feature["size_mm"])
+            else:
+                primitive = md.Manifold.cylinder(feature["height_mm"], feature["diameter_mm"] / 2,
+                                                circular_segments=48)
+            primitive = primitive.translate(feature["origin_mm"])
+            if solid is None:
+                solid = primitive
+            elif feature["operation"] == "cut":
+                solid -= primitive
+            else:
+                solid += primitive
     result = solid.to_mesh()
     mesh = Mesh()
     for face in result.tri_verts:
