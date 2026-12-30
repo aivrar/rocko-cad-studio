@@ -12,14 +12,68 @@ import signal
 import stat
 import struct
 import subprocess
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from mesh import Mesh, face_normal, parameters
+from mesh import Mesh, cadquery_shape, face_normal, parameters
 from storage import CadError, absolute_path, clean_path, paths_equal
 
 
 EXPORT_ROOTS = ()
 O_NOFOLLOW_FLAG = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _write_step(template, params, path):
+    import cadquery as cq
+
+    shape = cadquery_shape(template, params)
+    if not shape.isValid() or not shape.Solids():
+        raise ValueError("Expected a valid solid")
+    cq.exporters.export(shape, str(path), exportType="STEP")
+
+
+_STEP_RUNNER = """import json, sys
+src, template, params, path = sys.argv[1:]
+sys.path.insert(0, src)
+from exports import _write_step
+try:
+    import cadquery
+except Exception:
+    sys.exit(3)
+_write_step(template, json.loads(params), path)
+"""
+
+
+def encode_step(part, python=None, env=None, tmp_root=None):
+    setup = "Run backend_install with backend='cadquery' and accept_license=True after reviewing the license."
+    try:
+        with TemporaryDirectory(dir=tmp_root) as directory:
+            path = Path(directory) / "part.step"
+            if python is None:
+                _write_step(part["template"], part["params"], path)
+            else:
+                proc = _run_subprocess_bounded(
+                    [str(python), "-I", "-c", _STEP_RUNNER, str(Path(__file__).resolve().parent),
+                     part["template"], json.dumps(part["params"]), str(path)],
+                    cwd=directory, env=env, timeout_seconds=120)
+                if proc.returncode == 3:
+                    raise ImportError("CadQuery unavailable")
+                proc.check_returncode()
+            data = path.read_bytes()
+            if not (data.startswith(b"ISO-10303-21;") and data.rstrip().endswith(b"END-ISO-10303-21;")
+                    and b"HEADER;" in data and b"DATA;" in data and b"FILE_SCHEMA" in data
+                    and re.search(rb"#\d+\s*=\s*\w*BREP\s*\(", data)):
+                raise ValueError("Incomplete STEP solid")
+            return data
+    except ImportError as exc:
+        raise CadError(503, "backend_unavailable", "STEP requires CadQuery. " + setup,
+                       backend="cadquery", hint=setup) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise CadError(504, "execution_timeout", "STEP export exceeded 120 seconds.",
+                       hint="Simplify the part and retry.") from exc
+    except Exception as exc:
+        raise CadError(422, "step_export_failed", "CadQuery could not export a valid STEP solid.",
+                       backend="cadquery", hint="Check part dimensions and overlapping cuts, or export STL.") from exc
 
 
 def encode_obj(mesh):

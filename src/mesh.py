@@ -711,7 +711,7 @@ def tessellate(template, params):
     return box_csg(features(template, params))
 
 
-def cadquery_mesh(template, params):
+def cadquery_shape(template, params):
     import cadquery as cq
 
     if template == "planetary_flange":
@@ -775,7 +775,11 @@ def cadquery_mesh(template, params):
                 solid = solid.cut(primitive)
             else:
                 solid = solid.fuse(primitive)
-    points, faces = solid.clean().tessellate(0.05, 0.15)
+    return solid.clean()
+
+
+def cadquery_mesh(template, params):
+    points, faces = cadquery_shape(template, params).tessellate(0.05, 0.15)
     mesh = Mesh()
     for face in faces:
         mesh.triangle(*(points[i].toTuple() for i in face))

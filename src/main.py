@@ -399,20 +399,28 @@ def export_mesh(args, context):
         "obj": (".obj", exports.encode_obj),
     }
     if format_name == "step":
-        if not backend_status(data_root(context))["cadquery"]:
-            raise CadError(503, "backend_unavailable", "CadQuery is required for a STEP export plan.")
-        plan = dict(schema_version=1, backend="cadquery", units="mm", format="step",
-                    part_id=part["part_id"], revision=part["revision"], template=part["template"],
-                    params=part["params"], source=mesh.starter_script(part["template"], part["params"]),
-                    output_name=part["part_id"] + ".step")
-        suffix = ".step-plan.json"
-        data = (json.dumps(plan, sort_keys=True, indent=2) + "\n").encode("utf-8")
+        suffix = ".step"
+        if backend_status()["cadquery"]:
+            data = exports.encode_step(part)
+        else:
+            base_dir = data_root(context)
+            try:
+                python = backends.resolve_cadquery_python(base_dir)
+            except CadError as exc:
+                if exc.code == "backend_unavailable":
+                    exc.details["hint"] = str(exc)
+                raise
+            with backends.backend_busy_lock(base_dir, "cadquery", "export"):
+                env, tmp_root, _ = backends.isolated_env(base_dir)
+                data = exports.encode_step(part, python, env, tmp_root)
     else:
         suffix, encode = encoders[format_name]
         data = encode(mesh.tessellate(part["template"], part["params"]))
     path, root = exports.destination(args.get("output_dir"), args.get("filename", part["part_id"]),
                                      suffix, path_to_db.parent, context.get("workspace_root"))
     receipt = exports.write_export(path, root, data, create_root=root == path_to_db.parent)
+    if format_name == "step":
+        receipt["backend"] = "cadquery"
     return dict(receipt, part_id=part["part_id"], revision=part["revision"], format=format_name,
                 units="mm")
 
