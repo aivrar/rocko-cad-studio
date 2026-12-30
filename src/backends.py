@@ -15,6 +15,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -183,18 +184,32 @@ def _pid_alive(pid):
         return False
 
 
-def _lock_path(backend_dir):
-    return backend_dir / ".active.lock"
+def _lock_path(data_dir, backend):
+    base = validate_data_dir(data_dir)
+    runtime_root, _, _ = runtime_paths(base, backend)
+    locks_dir = runtime_root / ".locks"
+    _assert_dir_chain_safe(base, locks_dir)
+    return locks_dir / f"{backend}.lock"
 
 
-def _active_backend_lock(backend_dir):
-    lock_file = _lock_path(backend_dir)
+def _active_backend_lock(lock_file):
     if not lock_file.exists() or lock_file.is_symlink():
         return None
     try:
         data = json.loads(lock_file.read_text(encoding="utf-8"))
         pid = int(data.get("pid", 0))
     except (OSError, ValueError, TypeError):
+        # Avoid unlinking a brand-new lock file that another process just created and is finishing writing.
+        try:
+            age = time.time() - lock_file.stat().st_mtime
+        except OSError:
+            return None
+        if age < 2.0:
+            return {"pid": 0, "operation": "initializing"}
+        try:
+            lock_file.unlink()
+        except OSError:
+            pass
         return None
     if _pid_alive(pid):
         return data
@@ -207,11 +222,14 @@ def _active_backend_lock(backend_dir):
 
 @contextmanager
 def backend_busy_lock(data_dir, backend, operation):
-    _, _, backend_dir = runtime_paths(data_dir, backend)
-    backend_dir.mkdir(parents=True, exist_ok=True)
-    lock_file = _lock_path(backend_dir)
+    lock_file = _lock_path(data_dir, backend)
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    _assert_not_symlink(lock_file.parent, "backend locks directory")
     _assert_not_symlink(lock_file, "backend lock file")
-    payload = json.dumps({"pid": os.getpid(), "operation": operation, "started_at": _now_iso()}).encode("utf-8")
+    token = uuid4().hex
+    payload = json.dumps(
+        {"pid": os.getpid(), "token": token, "operation": operation, "started_at": _now_iso()}
+    ).encode("utf-8")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW_FLAG
     for attempt in range(2):
         try:
@@ -221,7 +239,7 @@ def backend_busy_lock(data_dir, backend, operation):
                 handle.flush()
             break
         except FileExistsError:
-            active = _active_backend_lock(backend_dir)
+            active = _active_backend_lock(lock_file)
             if active is not None:
                 raise CadError(
                     409,
@@ -236,7 +254,7 @@ def backend_busy_lock(data_dir, backend, operation):
     finally:
         try:
             current = json.loads(lock_file.read_text(encoding="utf-8"))
-            if int(current.get("pid", 0)) == os.getpid():
+            if int(current.get("pid", 0)) == os.getpid() and current.get("token") == token:
                 lock_file.unlink()
         except (OSError, ValueError, TypeError):
             pass
@@ -326,6 +344,38 @@ def _read_receipt(backend_dir):
         return None, None
 
 
+def _is_valid_receipt(receipt, backend):
+    return (
+        isinstance(receipt, dict)
+        and receipt.get("backend") == backend
+        and receipt.get("status") == "installed"
+        and receipt.get("verified") is True
+    )
+
+
+def _swap_staged_backend_dir(staging_dir, backend_dir, tmp_root):
+    """Atomically swap a verified staging directory into backend_dir with rollback on failure."""
+    _assert_not_symlink(staging_dir, "staging directory")
+    backend_dir.parent.mkdir(parents=True, exist_ok=True)
+    backup_dir = None
+    if backend_dir.exists() or backend_dir.is_symlink():
+        _assert_not_symlink(backend_dir, f"runtime/{backend_dir.name}")
+        backup_dir = tmp_root / f".backup-{backend_dir.name}-{uuid4().hex}"
+        os.replace(backend_dir, backup_dir)
+    try:
+        os.replace(staging_dir, backend_dir)
+    except Exception:
+        if backup_dir is not None and backup_dir.exists() and not backend_dir.exists():
+            try:
+                os.replace(backup_dir, backend_dir)
+            except OSError:
+                pass
+        raise
+    else:
+        if backup_dir is not None and backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def _validate_download_url(url):
     if not isinstance(url, str) or not url:
         raise CadError(400, "invalid_url", "Download URL must be a non-empty HTTPS URL.")
@@ -354,7 +404,7 @@ def _fetch_json(url, timeout=30):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Rocko-CAD-Studio/0.3.1",
+            "User-Agent": "Rocko-CAD-Studio/0.3.3",
             "Accept": "application/vnd.github+json",
         },
     )
@@ -372,7 +422,7 @@ def _fetch_json(url, timeout=30):
 
 def _fetch_text(url, timeout=30, max_bytes=262144):
     _validate_download_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "Rocko-CAD-Studio/0.3.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Rocko-CAD-Studio/0.3.3"})
     opener = _http_opener()
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -451,7 +501,7 @@ def _download_file(url, dest_path, tmp_root, timeout=DEFAULT_INSTALL_TIMEOUT, ma
     tmp_file = tmp_root / (".dl-" + uuid4().hex + ".part")
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Rocko-CAD-Studio/0.3.1"},
+        headers={"User-Agent": "Rocko-CAD-Studio/0.3.3"},
     )
     opener = _http_opener()
     digest = hashlib.sha256()
@@ -785,25 +835,22 @@ def _install_cadquery(args, data_dir, timeout_seconds):
     meta = BACKEND_CATALOG["cadquery"]
     _, tmp_root, backend_dir = runtime_paths(data_dir, "cadquery")
     env, tmp_root, pip_cache = isolated_env(data_dir)
-    backend_dir.mkdir(parents=True, exist_ok=True)
-    venv_dir = backend_dir / "venv"
-    _assert_not_symlink(venv_dir, "cadquery venv")
+    final_venv_dir = backend_dir / "venv"
+    _assert_not_symlink(final_venv_dir, "cadquery venv")
 
     requested = args.get("packages") or list(meta["default_packages"])
     if not requested or any(pkg not in CADQUERY_ALLOWED_PACKAGES for pkg in requested):
         raise CadError(400, "invalid_packages", "Packages must be drawn from cadquery, trimesh, manifold3d.")
     allow_fallback = args.get("allow_fallback", True)
-    force = bool(args.get("force", False))
 
-    if force and venv_dir.exists():
-        shutil.rmtree(venv_dir)
-    venv_python = _find_venv_python(venv_dir)
-
-    if not venv_python.exists():
+    staging_dir = tmp_root / f".stage-cadquery-{uuid4().hex}"
+    staging_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        staging_venv = staging_dir / "venv"
         try:
             proc = subprocess.run(
-                [sys.executable, "-m", "venv", str(venv_dir)],
-                cwd=str(backend_dir),
+                [sys.executable, "-m", "venv", str(staging_venv)],
+                cwd=str(staging_dir),
                 env=env,
                 capture_output=True,
                 text=True,
@@ -812,8 +859,8 @@ def _install_cadquery(args, data_dir, timeout_seconds):
             )
         except subprocess.TimeoutExpired as exc:
             raise CadError(504, "install_timeout", "Timed out creating isolated CadQuery venv.") from exc
-        venv_python = _find_venv_python(venv_dir)
-        if proc.returncode != 0 or not venv_python.exists():
+        staging_python = _find_venv_python(staging_venv)
+        if proc.returncode != 0 or not staging_python.exists():
             raise CadError(
                 500,
                 "install_failed",
@@ -821,125 +868,132 @@ def _install_cadquery(args, data_dir, timeout_seconds):
                 stderr=truncate_output(proc.stderr or proc.stdout, 1000),
             )
 
-    def run_pip(packages):
-        cmd = [
-            str(venv_python), "-m", "pip", "install",
-            "--no-input",
-            "--cache-dir", str(pip_cache),
-            *packages,
-        ]
-        try:
-            return subprocess.run(
-                cmd,
-                cwd=str(backend_dir),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                shell=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise CadError(504, "install_timeout", f"Timed out installing {', '.join(packages)}.") from exc
+        def run_pip(packages):
+            cmd = [
+                str(staging_python), "-m", "pip", "install",
+                "--no-input",
+                "--cache-dir", str(pip_cache),
+                *packages,
+            ]
+            try:
+                return subprocess.run(
+                    cmd,
+                    cwd=str(staging_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    shell=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise CadError(504, "install_timeout", f"Timed out installing {', '.join(packages)}.") from exc
 
-    installed_packages = list(requested)
-    fallback_used = False
-    notes = []
+        installed_packages = list(requested)
+        fallback_used = False
+        notes = []
 
-    pip_proc = run_pip(installed_packages)
-    if pip_proc.returncode != 0:
-        primary_err = truncate_output(pip_proc.stderr or pip_proc.stdout, 800)
-        if allow_fallback and installed_packages == ["cadquery"]:
-            notes.append(f"Primary cadquery install failed ({primary_err[:200]}); falling back to trimesh + manifold3d.")
-            installed_packages = list(meta["fallback_packages"])
-            fallback_used = True
-            fb_proc = run_pip(installed_packages)
-            if fb_proc.returncode != 0:
+        pip_proc = run_pip(installed_packages)
+        if pip_proc.returncode != 0:
+            primary_err = truncate_output(pip_proc.stderr or pip_proc.stdout, 800)
+            if allow_fallback and installed_packages == ["cadquery"]:
+                notes.append(f"Primary cadquery install failed ({primary_err[:200]}); falling back to trimesh + manifold3d.")
+                installed_packages = list(meta["fallback_packages"])
+                fallback_used = True
+                fb_proc = run_pip(installed_packages)
+                if fb_proc.returncode != 0:
+                    raise CadError(
+                        502,
+                        "install_failed",
+                        "Both cadquery and fallback trimesh+manifold3d installs failed.",
+                        stderr=truncate_output(fb_proc.stderr or fb_proc.stdout, 1000),
+                    )
+            else:
                 raise CadError(
                     502,
                     "install_failed",
-                    "Both cadquery and fallback trimesh+manifold3d installs failed.",
-                    stderr=truncate_output(fb_proc.stderr or fb_proc.stdout, 1000),
+                    f"pip failed installing {', '.join(installed_packages)}.",
+                    stderr=primary_err,
                 )
-        else:
-            raise CadError(
-                502,
-                "install_failed",
-                f"pip failed installing {', '.join(installed_packages)}.",
-                stderr=primary_err,
+
+        verify_code = (
+            "import importlib, json, sys\n"
+            "pkgs = json.loads(sys.argv[1])\n"
+            "versions = {}\n"
+            "for name in pkgs:\n"
+            "    mod = importlib.import_module(name)\n"
+            "    versions[name] = str(getattr(mod, '__version__', 'installed'))\n"
+            "print(json.dumps({'versions': versions}))\n"
+        )
+        try:
+            verify_proc = subprocess.run(
+                [str(staging_python), "-I", "-c", verify_code, json.dumps(installed_packages)],
+                cwd=str(staging_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                shell=False,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise CadError(504, "verify_timeout", "Timed out verifying CadQuery venv imports.") from exc
 
-    verify_code = (
-        "import importlib, json, sys\n"
-        "pkgs = json.loads(sys.argv[1])\n"
-        "versions = {}\n"
-        "for name in pkgs:\n"
-        "    mod = importlib.import_module(name)\n"
-        "    versions[name] = str(getattr(mod, '__version__', 'installed'))\n"
-        "print(json.dumps({'versions': versions}))\n"
-    )
-    try:
-        verify_proc = subprocess.run(
-            [str(venv_python), "-c", verify_code, json.dumps(installed_packages)],
-            cwd=str(backend_dir),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-            shell=False,
+        if verify_proc.returncode != 0:
+            raise CadError(
+                500,
+                "verify_failed",
+                "Installed packages failed import verification in isolated venv.",
+                stderr=truncate_output(verify_proc.stderr or verify_proc.stdout, 800),
+            )
+        try:
+            parsed = json.loads(verify_proc.stdout.strip().splitlines()[-1])
+            package_versions = parsed.get("versions", {})
+        except (IndexError, ValueError, TypeError):
+            package_versions = {pkg: "installed" for pkg in installed_packages}
+
+        cadquery_available = "cadquery" in package_versions
+        primary_version = (
+            package_versions.get("cadquery")
+            or next(iter(package_versions.values()), "installed")
         )
-    except subprocess.TimeoutExpired as exc:
-        raise CadError(504, "verify_timeout", "Timed out verifying CadQuery venv imports.") from exc
 
-    if verify_proc.returncode != 0:
-        raise CadError(
-            500,
-            "verify_failed",
-            "Installed packages failed import verification in isolated venv.",
-            stderr=truncate_output(verify_proc.stderr or verify_proc.stdout, 800),
-        )
-    try:
-        parsed = json.loads(verify_proc.stdout.strip().splitlines()[-1])
-        package_versions = parsed.get("versions", {})
-    except (IndexError, ValueError, TypeError):
-        package_versions = {pkg: "installed" for pkg in installed_packages}
+        final_venv_python = final_venv_dir / staging_python.relative_to(staging_venv)
+        receipt = {
+            "schema_version": 1,
+            "backend": "cadquery",
+            "name": meta["name"],
+            "status": "installed",
+            "source": "pip_venv",
+            "repository": meta["repository"],
+            "repository_url": meta["repository_url"],
+            "license": meta["license"],
+            "license_accepted": True,
+            "installed_at": _now_iso(),
+            "venv_path": str(final_venv_dir),
+            "python_path": str(final_venv_python),
+            "executable": str(final_venv_python),
+            "packages": installed_packages,
+            "package_versions": package_versions,
+            "cadquery_available": cadquery_available,
+            "fallback_used": fallback_used,
+            "version": primary_version,
+            "verified": True,
+        }
+        _write_json_atomic(staging_dir / "install.json", receipt)
+        _swap_staged_backend_dir(staging_dir, backend_dir, tmp_root)
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
-    cadquery_available = "cadquery" in package_versions
-    primary_version = (
-        package_versions.get("cadquery")
-        or next(iter(package_versions.values()), "installed")
-    )
-
-    receipt = {
-        "schema_version": 1,
-        "backend": "cadquery",
-        "name": meta["name"],
-        "status": "installed",
-        "source": "pip_venv",
-        "repository": meta["repository"],
-        "repository_url": meta["repository_url"],
-        "license": meta["license"],
-        "license_accepted": True,
-        "installed_at": _now_iso(),
-        "venv_path": str(venv_dir),
-        "python_path": str(venv_python),
-        "executable": str(venv_python),
-        "packages": installed_packages,
-        "package_versions": package_versions,
-        "cadquery_available": cadquery_available,
-        "fallback_used": fallback_used,
-        "version": primary_version,
-        "verified": True,
-    }
-    receipt_path = _write_json_atomic(backend_dir / "install.json", receipt)
+    receipt_path = backend_dir / "install.json"
     return {
         "backend": "cadquery",
         "name": meta["name"],
         "installed": True,
         "ready": True,
         "source": "pip_venv",
-        "path": str(venv_python),
-        "executable": str(venv_python),
-        "venv_path": str(venv_dir),
+        "path": str(final_venv_python),
+        "executable": str(final_venv_python),
+        "venv_path": str(final_venv_dir),
         "receipt_path": str(receipt_path),
         "version": primary_version,
         "repository": meta["repository"],
@@ -958,33 +1012,38 @@ def _install_appimage_backend(backend, args, data_dir, timeout_seconds):
     meta = BACKEND_CATALOG[backend]
     _, tmp_root, backend_dir = runtime_paths(data_dir, backend)
     env, tmp_root, _ = isolated_env(data_dir)
-    backend_dir.mkdir(parents=True, exist_ok=True)
     bin_name = meta["bin_name"]
-    bin_dir = backend_dir / "bin"
-    bin_path = bin_dir / bin_name
+    final_bin_path = backend_dir / "bin" / bin_name
     force = bool(args.get("force", False))
 
     if backend == "openscad" and not force:
         system_bin = _safe_which(meta["which_names"])
         if system_bin:
-            ok, version, detail = _verify_cli_version(system_bin, env, cwd=backend_dir)
+            ok, version, detail = _verify_cli_version(system_bin, env, cwd=tmp_root)
             if ok:
-                receipt = {
-                    "schema_version": 1,
-                    "backend": backend,
-                    "name": meta["name"],
-                    "status": "installed",
-                    "source": "system_path",
-                    "repository": meta["repository"],
-                    "repository_url": meta["repository_url"],
-                    "license": meta["license"],
-                    "license_accepted": True,
-                    "installed_at": _now_iso(),
-                    "executable": system_bin,
-                    "version": version,
-                    "verified": True,
-                }
-                receipt_path = _write_json_atomic(backend_dir / "install.json", receipt)
+                staging_dir = tmp_root / f".stage-{backend}-{uuid4().hex}"
+                staging_dir.mkdir(parents=True, exist_ok=False)
+                try:
+                    receipt = {
+                        "schema_version": 1,
+                        "backend": backend,
+                        "name": meta["name"],
+                        "status": "installed",
+                        "source": "system_path",
+                        "repository": meta["repository"],
+                        "repository_url": meta["repository_url"],
+                        "license": meta["license"],
+                        "license_accepted": True,
+                        "installed_at": _now_iso(),
+                        "executable": system_bin,
+                        "version": version,
+                        "verified": True,
+                    }
+                    _write_json_atomic(staging_dir / "install.json", receipt)
+                    _swap_staged_backend_dir(staging_dir, backend_dir, tmp_root)
+                finally:
+                    if staging_dir.exists():
+                        shutil.rmtree(staging_dir, ignore_errors=True)
                 return {
                     "backend": backend,
                     "name": meta["name"],
@@ -993,7 +1052,7 @@ def _install_appimage_backend(backend, args, data_dir, timeout_seconds):
                     "source": "system_path",
                     "path": system_bin,
                     "executable": system_bin,
-                    "receipt_path": str(receipt_path),
+                    "receipt_path": str(backend_dir / "install.json"),
                     "version": version,
                     "repository": meta["repository"],
                     "repository_url": meta["repository_url"],
@@ -1030,135 +1089,152 @@ def _install_appimage_backend(backend, args, data_dir, timeout_seconds):
             download_url=download_url,
         )
 
-    asset_path = backend_dir / asset_name
-    _assert_not_symlink(asset_path, asset_name)
-    size_bytes, asset_sha256 = _download_file(
-        download_url,
-        asset_path,
-        tmp_root,
-        timeout=timeout_seconds,
-        max_bytes=MAX_DOWNLOAD_BYTES,
-    )
-    if not hmac.compare_digest(asset_sha256.lower(), expected_sha256.lower()):
-        try:
-            asset_path.unlink()
-        except FileNotFoundError:
-            pass
-        raise CadError(
-            502,
-            "checksum_mismatch",
-            f"SHA-256 verification failed for {asset_name}; downloaded artifact was deleted.",
-            asset_name=asset_name,
-            expected_sha256=expected_sha256.lower(),
-            actual_sha256=asset_sha256.lower(),
+    staging_dir = tmp_root / f".stage-{backend}-{uuid4().hex}"
+    staging_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        staging_bin_path = staging_dir / "bin" / bin_name
+        asset_path = staging_dir / asset_name
+        _assert_not_symlink(asset_path, asset_name)
+        size_bytes, asset_sha256 = _download_file(
+            download_url,
+            asset_path,
+            tmp_root,
+            timeout=timeout_seconds,
+            max_bytes=MAX_DOWNLOAD_BYTES,
         )
-
-    notes = []
-    source_kind = "appimage"
-    target_bin = asset_path
-
-    if asset_name.lower().endswith(".appimage"):
-        os.chmod(asset_path, 0o755)
-        direct_ok, version, direct_detail = _verify_cli_version(asset_path, env, cwd=backend_dir)
-        if direct_ok:
-            _link_managed_binary(bin_path, asset_path, backend_dir)
-            source_kind = "appimage"
-        else:
-            notes.append(f"Direct AppImage run unavailable ({direct_detail[:120]}); extracting via --appimage-extract.")
-            squashfs_root = backend_dir / "squashfs-root"
-            _assert_not_symlink(squashfs_root, "squashfs-root")
-            if squashfs_root.exists():
-                shutil.rmtree(squashfs_root)
+        if not hmac.compare_digest(asset_sha256.lower(), expected_sha256.lower()):
             try:
-                extract_proc = subprocess.run(
-                    [str(asset_path), "--appimage-extract"],
-                    cwd=str(backend_dir),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    shell=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise CadError(504, "install_timeout", f"Timed out extracting {asset_name}.") from exc
-            if extract_proc.returncode != 0 or not squashfs_root.is_dir() or squashfs_root.is_symlink():
-                raise CadError(
-                    500,
-                    "extract_failed",
-                    f"Failed to extract {asset_name} using --appimage-extract.",
-                    stderr=truncate_output(extract_proc.stderr or extract_proc.stdout, 800),
-                )
-            _check_extracted_size(squashfs_root, MAX_EXTRACT_BYTES)
-            located = _locate_extracted_binary(squashfs_root, meta["which_names"], backend_dir)
-            if located is None:
-                raise CadError(
-                    500,
-                    "binary_not_found",
-                    f"Could not locate {bin_name} inside extracted {asset_name}.",
-                )
-            target_bin = located
-            source_kind = "appimage_extracted"
-            _link_managed_binary(bin_path, target_bin, backend_dir)
-            ok, version, detail = _verify_cli_version(bin_path, env, cwd=backend_dir)
-            if not ok:
-                # Some AppImages require APPDIR / LD_LIBRARY_PATH when run from squashfs-root.
-                _write_exec_wrapper(bin_path, target_bin, appdir=squashfs_root)
-                ok, version, detail = _verify_cli_version(bin_path, env, cwd=backend_dir)
-                if not ok:
+                asset_path.unlink()
+            except FileNotFoundError:
+                pass
+            raise CadError(
+                502,
+                "checksum_mismatch",
+                f"SHA-256 verification failed for {asset_name}; downloaded artifact was deleted.",
+                asset_name=asset_name,
+                expected_sha256=expected_sha256.lower(),
+                actual_sha256=asset_sha256.lower(),
+            )
+
+        notes = []
+        source_kind = "appimage"
+        target_bin = asset_path
+        wrapper_appdir_rel = None
+        used_wrapper = False
+
+        if asset_name.lower().endswith(".appimage"):
+            os.chmod(asset_path, 0o755)
+            direct_ok, version, direct_detail = _verify_cli_version(asset_path, env, cwd=staging_dir)
+            if direct_ok:
+                _link_managed_binary(staging_bin_path, asset_path, staging_dir)
+                used_wrapper = not staging_bin_path.is_symlink()
+                source_kind = "appimage"
+            else:
+                notes.append(f"Direct AppImage run unavailable ({direct_detail[:120]}); extracting via --appimage-extract.")
+                squashfs_root = staging_dir / "squashfs-root"
+                _assert_not_symlink(squashfs_root, "squashfs-root")
+                try:
+                    extract_proc = subprocess.run(
+                        [str(asset_path), "--appimage-extract"],
+                        cwd=str(staging_dir),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_seconds,
+                        shell=False,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise CadError(504, "install_timeout", f"Timed out extracting {asset_name}.") from exc
+                if extract_proc.returncode != 0 or not squashfs_root.is_dir() or squashfs_root.is_symlink():
                     raise CadError(
                         500,
-                        "verify_failed",
-                        f"Extracted {meta['name']} binary failed --version check.",
-                        stderr=detail,
+                        "extract_failed",
+                        f"Failed to extract {asset_name} using --appimage-extract.",
+                        stderr=truncate_output(extract_proc.stderr or extract_proc.stdout, 800),
                     )
-    else:
-        extract_dir = backend_dir / "extracted"
-        _assert_not_symlink(extract_dir, "extracted")
-        if extract_dir.exists():
-            shutil.rmtree(extract_dir)
-        _safe_extract_archive(asset_path, extract_dir, MAX_EXTRACT_BYTES)
-        located = _locate_extracted_binary(extract_dir, meta["which_names"], backend_dir)
-        if located is None:
-            raise CadError(500, "binary_not_found", f"Could not locate {bin_name} inside archive {asset_name}.")
-        target_bin = located
-        source_kind = "archive"
-        _link_managed_binary(bin_path, target_bin, backend_dir)
-        ok, version, detail = _verify_cli_version(bin_path, env, cwd=backend_dir)
-        if not ok:
-            raise CadError(500, "verify_failed", f"{meta['name']} failed --version check.", stderr=detail)
+                _check_extracted_size(squashfs_root, MAX_EXTRACT_BYTES)
+                located = _locate_extracted_binary(squashfs_root, meta["which_names"], staging_dir)
+                if located is None:
+                    raise CadError(
+                        500,
+                        "binary_not_found",
+                        f"Could not locate {bin_name} inside extracted {asset_name}.",
+                    )
+                target_bin = located
+                source_kind = "appimage_extracted"
+                _link_managed_binary(staging_bin_path, target_bin, staging_dir)
+                used_wrapper = not staging_bin_path.is_symlink()
+                ok, version, detail = _verify_cli_version(staging_bin_path, env, cwd=staging_dir)
+                if not ok:
+                    # Some AppImages require APPDIR / LD_LIBRARY_PATH when run from squashfs-root.
+                    _write_exec_wrapper(staging_bin_path, target_bin, appdir=squashfs_root)
+                    used_wrapper = True
+                    wrapper_appdir_rel = squashfs_root.relative_to(staging_dir)
+                    ok, version, detail = _verify_cli_version(staging_bin_path, env, cwd=staging_dir)
+                    if not ok:
+                        raise CadError(
+                            500,
+                            "verify_failed",
+                            f"Extracted {meta['name']} binary failed --version check.",
+                            stderr=detail,
+                        )
+        else:
+            extract_dir = staging_dir / "extracted"
+            _assert_not_symlink(extract_dir, "extracted")
+            _safe_extract_archive(asset_path, extract_dir, MAX_EXTRACT_BYTES)
+            located = _locate_extracted_binary(extract_dir, meta["which_names"], staging_dir)
+            if located is None:
+                raise CadError(500, "binary_not_found", f"Could not locate {bin_name} inside archive {asset_name}.")
+            target_bin = located
+            source_kind = "archive"
+            _link_managed_binary(staging_bin_path, target_bin, staging_dir)
+            used_wrapper = not staging_bin_path.is_symlink()
+            ok, version, detail = _verify_cli_version(staging_bin_path, env, cwd=staging_dir)
+            if not ok:
+                raise CadError(500, "verify_failed", f"{meta['name']} failed --version check.", stderr=detail)
 
-    version_text = version or tag_name or "installed"
-    receipt = {
-        "schema_version": 1,
-        "backend": backend,
-        "name": meta["name"],
-        "status": "installed",
-        "source": source_kind,
-        "repository": meta["repository"],
-        "repository_url": meta["repository_url"],
-        "license": meta["license"],
-        "license_accepted": True,
-        "installed_at": _now_iso(),
-        "executable": str(bin_path),
-        "target_binary": str(target_bin),
-        "asset_name": asset_name,
-        "download_url": download_url,
-        "size_bytes": size_bytes,
-        "sha256": asset_sha256,
-        "sha256_verified": True,
-        "version": version_text,
-        "verified": True,
-    }
-    receipt_path = _write_json_atomic(backend_dir / "install.json", receipt)
+        final_target_bin = backend_dir / target_bin.relative_to(staging_dir)
+        if used_wrapper:
+            final_appdir = (backend_dir / wrapper_appdir_rel) if wrapper_appdir_rel is not None else None
+            _write_exec_wrapper(staging_bin_path, final_target_bin, appdir=final_appdir)
+
+        version_text = version or tag_name or "installed"
+        receipt = {
+            "schema_version": 1,
+            "backend": backend,
+            "name": meta["name"],
+            "status": "installed",
+            "source": source_kind,
+            "repository": meta["repository"],
+            "repository_url": meta["repository_url"],
+            "license": meta["license"],
+            "license_accepted": True,
+            "installed_at": _now_iso(),
+            "executable": str(final_bin_path),
+            "target_binary": str(final_target_bin),
+            "asset_name": asset_name,
+            "download_url": download_url,
+            "size_bytes": size_bytes,
+            "sha256": asset_sha256,
+            "sha256_verified": True,
+            "version": version_text,
+            "verified": True,
+        }
+        _write_json_atomic(staging_dir / "install.json", receipt)
+        _swap_staged_backend_dir(staging_dir, backend_dir, tmp_root)
+    finally:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
     return {
         "backend": backend,
         "name": meta["name"],
         "installed": True,
         "ready": True,
         "source": source_kind,
-        "path": str(bin_path),
-        "executable": str(bin_path),
-        "receipt_path": str(receipt_path),
+        "path": str(final_bin_path),
+        "executable": str(final_bin_path),
+        "receipt_path": str(backend_dir / "install.json"),
         "version": version_text,
         "repository": meta["repository"],
         "repository_url": meta["repository_url"],
@@ -1202,19 +1278,12 @@ def backend_remove(args, data_dir):
         raise CadError(400, "unknown_backend", f"Unsupported CAD backend: {backend}")
     meta = BACKEND_CATALOG[backend]
     _, _, backend_dir = runtime_paths(data_dir, backend)
-    active = _active_backend_lock(backend_dir)
-    if active is not None:
-        raise CadError(
-            409,
-            "backend_busy",
-            f"Cannot remove '{backend}' while '{active.get('operation', 'job')}' is active (pid {active.get('pid')}).",
-            backend=backend,
-        )
     removed = False
-    if backend_dir.exists():
-        _assert_not_symlink(backend_dir, f"runtime/{backend}")
-        shutil.rmtree(backend_dir)
-        removed = True
+    with backend_busy_lock(data_dir, backend, "remove"):
+        if backend_dir.exists():
+            _assert_not_symlink(backend_dir, f"runtime/{backend}")
+            shutil.rmtree(backend_dir)
+            removed = True
     still_on_path = False
     if "which_names" in meta:
         still_on_path = _safe_which(meta["which_names"]) is not None
@@ -1271,20 +1340,20 @@ def _detect_cadquery(data_dir):
         "fallback_used": False,
         "receipt_path": None,
     }
-    if venv_dir.exists() and not venv_dir.is_symlink() and venv_python.exists():
+    if _is_valid_receipt(receipt, "cadquery") and venv_dir.exists() and not venv_dir.is_symlink() and venv_python.exists():
         resolved_py = venv_python.resolve()
         if not _is_c_drive_path(resolved_py):
-            pkgs = list(receipt.get("packages", [])) if receipt else []
-            cq_avail = bool(receipt.get("cadquery_available", "cadquery" in pkgs)) if receipt else True
+            pkgs = list(receipt.get("packages", []))
+            cq_avail = bool(receipt.get("cadquery_available", "cadquery" in pkgs))
             base_info.update({
                 "ready": True,
                 "installed": True,
-                "source": (receipt or {}).get("source", "pip_venv"),
+                "source": receipt.get("source", "pip_venv"),
                 "path": str(venv_python),
-                "version": (receipt or {}).get("version"),
+                "version": receipt.get("version"),
                 "packages": pkgs,
                 "cadquery_available": cq_avail,
-                "fallback_used": bool((receipt or {}).get("fallback_used", False)),
+                "fallback_used": bool(receipt.get("fallback_used", False)),
                 "receipt_path": str(receipt_path) if receipt_path else None,
             })
             return base_info
@@ -1332,17 +1401,24 @@ def _detect_cli_engine(backend, data_dir):
         "version": None,
         "receipt_path": None,
     }
-    if bin_path.exists() and not bin_path.parent.is_symlink() and _managed_executable_safe(bin_path, backend_dir):
+    valid_receipt = _is_valid_receipt(receipt, backend)
+    if (
+        valid_receipt
+        and receipt.get("source") != "system_path"
+        and bin_path.exists()
+        and not bin_path.parent.is_symlink()
+        and _managed_executable_safe(bin_path, backend_dir)
+    ):
         base_info.update({
             "ready": True,
             "installed": True,
-            "source": (receipt or {}).get("source", "managed_runtime"),
+            "source": receipt.get("source", "managed_runtime"),
             "path": str(bin_path),
-            "version": (receipt or {}).get("version"),
+            "version": receipt.get("version"),
             "receipt_path": str(receipt_path) if receipt_path else None,
         })
         return base_info
-    if receipt and receipt.get("source") == "system_path":
+    if valid_receipt and receipt.get("source") == "system_path":
         exec_path = receipt.get("executable")
         if (
             exec_path
@@ -1367,8 +1443,8 @@ def _detect_cli_engine(backend, data_dir):
             "installed": True,
             "source": "system_path",
             "path": found,
-            "version": (receipt or {}).get("version"),
-            "receipt_path": str(receipt_path) if receipt_path else None,
+            "version": receipt.get("version") if valid_receipt else None,
+            "receipt_path": str(receipt_path) if (valid_receipt and receipt_path) else None,
         })
     return base_info
 
@@ -1399,9 +1475,10 @@ def resolve_openscad_binary(data_dir):
 
 def resolve_cadquery_python(data_dir):
     _, _, backend_dir = runtime_paths(data_dir, "cadquery")
+    receipt, _ = _read_receipt(backend_dir)
     venv_dir = backend_dir / "venv"
     _assert_not_symlink(venv_dir, "cadquery venv")
-    if venv_dir.exists():
+    if _is_valid_receipt(receipt, "cadquery") and venv_dir.exists():
         for subdir_name in ("bin", "Scripts"):
             subdir = venv_dir / subdir_name
             if subdir.exists():

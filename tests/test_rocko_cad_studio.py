@@ -76,8 +76,8 @@ class CadStudioTests(unittest.TestCase):
         names = {tool["name"] for tool in manifest["tools"]}
         self.assertEqual(names, set(cad.TOOLS))
         self.assertEqual(len(names), 15)
-        self.assertEqual(manifest["version"], "0.3.2")
-        self.assertEqual(cad.VERSION, "0.3.1")
+        self.assertEqual(manifest["version"], "0.3.3")
+        self.assertEqual(cad.VERSION, "0.3.3")
         tools_by_name = {tool["name"]: tool for tool in manifest["tools"]}
         self.assertIn("data.write", tools_by_name["export_mesh"]["permissions"])
         self.assertIn("data.write", tools_by_name["openscad_plan"]["permissions"])
@@ -676,6 +676,17 @@ class CadStudioTests(unittest.TestCase):
             encoding="utf-8",
         )
         os.chmod(fake_openscad, 0o755)
+        (fake_openscad.parent.parent / "install.json").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "backend": "openscad",
+                "status": "installed",
+                "source": "appimage_extracted",
+                "executable": str(fake_openscad),
+                "verified": True,
+            }),
+            encoding="utf-8",
+        )
 
         for fmt in ("stl", "3mf", "png"):
             with self.subTest(output_format=fmt):
@@ -749,6 +760,18 @@ class CadStudioTests(unittest.TestCase):
             "        with open(path, 'w', encoding='ascii') as f:\n"
             "            f.write('solid cq_' + exportType + '\\nendsolid cq\\n')\n"
             "exporters = _Exporters()\n",
+            encoding="utf-8",
+        )
+        (venv_dir.parent / "install.json").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "backend": "cadquery",
+                "status": "installed",
+                "source": "pip_venv",
+                "packages": ["cadquery"],
+                "cadquery_available": True,
+                "verified": True,
+            }),
             encoding="utf-8",
         )
 
@@ -963,6 +986,18 @@ class CadStudioTests(unittest.TestCase):
             "        assert sum(1 for op in self.ops if op[0] == 'cut') >= 7, self.ops\n"
             "        return ([Vector(0,0,0), Vector(10,0,0), Vector(0,10,0), Vector(0,0,10)],\n"
             "                [(0,2,1), (0,1,3), (1,2,3), (2,0,3)])\n",
+            encoding="utf-8",
+        )
+        (venv_dir.parent / "install.json").write_text(
+            json.dumps({
+                "schema_version": 1,
+                "backend": "cadquery",
+                "status": "installed",
+                "source": "pip_venv",
+                "packages": ["cadquery"],
+                "cadquery_available": True,
+                "verified": True,
+            }),
             encoding="utf-8",
         )
         res = self.call_tool("mesh_evaluate", {"part_id": part["part_id"], "backend": "cadquery"})

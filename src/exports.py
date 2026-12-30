@@ -8,11 +8,14 @@ import math
 import os
 from pathlib import Path
 import re
+import selectors
 import signal
 import stat
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
+import threading
+import time
 from uuid import uuid4
 
 from mesh import Mesh, cadquery_shape, face_normal, parameters
@@ -21,6 +24,21 @@ from storage import CadError, absolute_path, clean_path, paths_equal
 
 EXPORT_ROOTS = ()
 O_NOFOLLOW_FLAG = getattr(os, "O_NOFOLLOW", 0)
+MAX_SUBPROCESS_CAPTURE_BYTES = 65_536
+PIPE_READ_CHUNK_BYTES = 16_384
+MAX_MESH_JSON_BYTES = 64 * 1024 * 1024
+
+
+def _ensure_safe_tmp_root(tmp_root):
+    if tmp_root is None:
+        raise CadError(400, "invalid_path", "An off-C: temporary directory (tmp_root) is required.")
+    tmp_dir = absolute_path(tmp_root)
+    if tmp_dir.is_symlink():
+        raise CadError(403, "path_forbidden", "Temporary runtime directory must not be a symlink.")
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    if tmp_dir.is_symlink() or not tmp_dir.is_dir():
+        raise CadError(403, "path_forbidden", "Temporary runtime directory must be a regular directory.")
+    return tmp_dir
 
 
 def _write_step(template, params, path):
@@ -46,8 +64,9 @@ _write_step(template, json.loads(params), path)
 
 def encode_step(part, python=None, env=None, tmp_root=None):
     setup = "Run backend_install with backend='cadquery' and accept_license=True after reviewing the license."
+    tmp_dir = _ensure_safe_tmp_root(tmp_root)
     try:
-        with TemporaryDirectory(dir=tmp_root) as directory:
+        with TemporaryDirectory(dir=str(tmp_dir)) as directory:
             path = Path(directory) / "part.step"
             if python is None:
                 _write_step(part["template"], part["params"], path)
@@ -65,6 +84,8 @@ def encode_step(part, python=None, env=None, tmp_root=None):
                     and re.search(rb"#\d+\s*=\s*\w*BREP\s*\(", data)):
                 raise ValueError("Incomplete STEP solid")
             return data
+    except CadError:
+        raise
     except ImportError as exc:
         raise CadError(503, "backend_unavailable", "STEP requires CadQuery. " + setup,
                        backend="cadquery", hint=setup) from exc
@@ -302,37 +323,192 @@ def _validate_output_target(output):
         raise CadError(403, "path_forbidden", "Use a regular local export target.")
 
 
-def _run_subprocess_bounded(command, *, cwd, env, timeout_seconds):
-    popen_kwargs = dict(
-        cwd=str(cwd),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        shell=False,
-    )
+def _append_bounded(buf, chunk, limit):
+    if not chunk:
+        return False
+    remaining = limit - len(buf)
+    if remaining <= 0:
+        return True
+    if len(chunk) <= remaining:
+        buf.extend(chunk)
+        return False
+    buf.extend(chunk[:remaining])
+    return True
+
+
+def _kill_process_tree(proc):
     if os.name != "nt":
-        popen_kwargs["start_new_session"] = True
-    proc = subprocess.Popen(command, **popen_kwargs)
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout_seconds)
-        return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
-    except subprocess.TimeoutExpired:
         try:
-            if os.name != "nt":
-                os.killpg(proc.pid, signal.SIGKILL)
-            else:
-                proc.kill()
+            os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             try:
                 proc.kill()
             except OSError:
                 pass
+    else:
         try:
-            proc.communicate(timeout=5)
-        except Exception:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                shell=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
             pass
-        raise
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_subprocess_bounded(command, *, cwd, env, timeout_seconds, max_capture_bytes=MAX_SUBPROCESS_CAPTURE_BYTES):
+    cap = max(1, int(max_capture_bytes))
+    deadline = time.monotonic() + max(0.05, float(timeout_seconds))
+    popen_kwargs = dict(
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=False,
+    )
+    if os.name != "nt":
+        popen_kwargs["start_new_session"] = True
+    elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+
+    proc = subprocess.Popen(command, **popen_kwargs)
+    out_buf = bytearray()
+    err_buf = bytearray()
+    out_trunc = False
+    err_trunc = False
+    timed_out = False
+
+    if os.name != "nt":
+        sel = selectors.DefaultSelector()
+        try:
+            for stream, tag in ((proc.stdout, "out"), (proc.stderr, "err")):
+                if stream is not None:
+                    os.set_blocking(stream.fileno(), False)
+                    sel.register(stream, selectors.EVENT_READ, tag)
+            while sel.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                events = sel.select(timeout=remaining)
+                if not events:
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+                    continue
+                for key, _mask in events:
+                    stream = key.fileobj
+                    try:
+                        chunk = os.read(stream.fileno(), PIPE_READ_CHUNK_BYTES)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        sel.unregister(stream)
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                        continue
+                    if key.data == "out":
+                        if _append_bounded(out_buf, chunk, cap):
+                            out_trunc = True
+                    else:
+                        if _append_bounded(err_buf, chunk, cap):
+                            err_trunc = True
+            if not timed_out:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+            if timed_out:
+                _kill_process_tree(proc)
+        finally:
+            for key in list(sel.get_map().values()):
+                try:
+                    sel.unregister(key.fileobj)
+                except Exception:
+                    pass
+            sel.close()
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if proc.poll() is None:
+                _kill_process_tree(proc)
+    else:
+        trunc_flags = {"out": False, "err": False}
+
+        def _drain(stream, buf, flag_key):
+            try:
+                while True:
+                    chunk = stream.read(PIPE_READ_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    if _append_bounded(buf, chunk, cap):
+                        trunc_flags[flag_key] = True
+            except OSError:
+                pass
+            finally:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+        t_out = threading.Thread(target=_drain, args=(proc.stdout, out_buf, "out"), daemon=True)
+        t_err = threading.Thread(target=_drain, args=(proc.stderr, err_buf, "err"), daemon=True)
+        t_out.start()
+        t_err.start()
+        try:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_process_tree(proc)
+            for thread in (t_out, t_err):
+                join_timeout = max(0.05, deadline - time.monotonic()) if not timed_out else 0.5
+                thread.join(timeout=join_timeout)
+                if thread.is_alive() and not timed_out:
+                    timed_out = True
+                    _kill_process_tree(proc)
+                    thread.join(timeout=0.5)
+        finally:
+            if proc.poll() is None:
+                _kill_process_tree(proc)
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        out_trunc = trunc_flags["out"]
+        err_trunc = trunc_flags["err"]
+
+    stdout = bytes(out_buf).decode("utf-8", errors="replace")
+    stderr = bytes(err_buf).decode("utf-8", errors="replace")
+    if out_trunc:
+        stdout += "\n...[truncated]"
+    if err_trunc:
+        stderr += "\n...[truncated]"
+    if timed_out:
+        raise subprocess.TimeoutExpired(command, timeout_seconds, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
 
 
 def _sha256_file(path):
@@ -360,79 +536,84 @@ def openscad_plan(part, args, data_dir, workspace_root):
                 format=fmt, license=OPENSCAD_LICENSE, command=["openscad", "-o", str(output), str(path)])
 
 
-def openscad_render(part, args, data_dir, workspace_root, openscad_bin, isolated_env):
+def openscad_render(part, args, data_dir, workspace_root, openscad_bin, isolated_env, tmp_root=None):
     fmt = args.get("output_format", "stl")
     if fmt not in ("stl", "3mf", "png"):
         raise CadError(400, "invalid_format", "OpenSCAD output_format must be stl, 3mf, or png.")
     timeout_seconds = int(args.get("timeout_seconds", 120))
+    data_dir_abs = absolute_path(data_dir)
+    tmp_dir = _ensure_safe_tmp_root(tmp_root if tmp_root is not None else (data_dir_abs / "runtime" / ".tmp"))
     script = build_openscad_script(part)
-    default_dir = str(absolute_path(data_dir) / "exports" / part["part_id"])
+    default_dir = str(data_dir_abs / "exports" / part["part_id"])
     raw_dir = args.get("output_dir")
     target_dir = default_dir if raw_dir is None else raw_dir
     name = args.get("filename", part["part_id"])
 
-    scad_path, root = destination(target_dir, name, ".scad", data_dir, workspace_root)
-    output_path, _ = destination(str(scad_path.parent), scad_path.stem, "." + fmt, data_dir, workspace_root)
+    scad_path, root = destination(target_dir, name, ".scad", data_dir_abs, workspace_root)
+    output_path, _ = destination(str(scad_path.parent), scad_path.stem, "." + fmt, data_dir_abs, workspace_root)
     _validate_output_target(output_path)
 
-    write_export(scad_path, root, script, create_root=root == data_dir)
+    write_export(scad_path, root, script, create_root=paths_equal(root, data_dir_abs))
 
     render_env = dict(isolated_env)
     if fmt == "png" and not render_env.get("DISPLAY"):
         render_env.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-    command = [str(openscad_bin), "-o", str(output_path), str(scad_path)]
-    try:
-        proc = _run_subprocess_bounded(
-            command,
-            cwd=scad_path.parent,
-            env=render_env,
-            timeout_seconds=timeout_seconds,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise CadError(
-            504,
-            "render_timeout",
-            f"OpenSCAD render timed out after {timeout_seconds} seconds.",
-            scad_path=str(scad_path),
-        ) from exc
-    except OSError as exc:
-        raise CadError(500, "render_failed", f"Failed to launch OpenSCAD: {exc}") from exc
+    public_command = [str(openscad_bin), "-o", str(output_path), str(scad_path)]
+    with TemporaryDirectory(dir=str(tmp_dir)) as work_dir:
+        staged_out = Path(work_dir) / f"render.{fmt}"
+        command = [str(openscad_bin), "-o", str(staged_out), str(scad_path)]
+        try:
+            proc = _run_subprocess_bounded(
+                command,
+                cwd=work_dir,
+                env=render_env,
+                timeout_seconds=timeout_seconds,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise CadError(
+                504,
+                "render_timeout",
+                f"OpenSCAD render timed out after {timeout_seconds} seconds.",
+                scad_path=str(scad_path),
+            ) from exc
+        except OSError as exc:
+            raise CadError(500, "render_failed", f"Failed to launch OpenSCAD: {exc}") from exc
 
-    stdout = _truncate_text(proc.stdout)
-    stderr = _truncate_text(proc.stderr)
-    if proc.returncode != 0:
-        raise CadError(
-            422,
-            "render_failed",
-            f"OpenSCAD exited with status {proc.returncode}.",
-            returncode=proc.returncode,
-            stdout=stdout,
-            stderr=stderr,
-            scad_path=str(scad_path),
-        )
-    _validate_output_target(output_path)
-    if not output_path.is_file():
-        raise CadError(
-            422,
-            "render_failed",
-            "OpenSCAD completed without producing an output file.",
-            returncode=proc.returncode,
-            stdout=stdout,
-            stderr=stderr,
-            scad_path=str(scad_path),
-        )
-    size_bytes, digest = _sha256_file(output_path)
-    if size_bytes == 0:
-        raise CadError(
-            422,
-            "render_failed",
-            "OpenSCAD produced an empty output file.",
-            returncode=proc.returncode,
-            stdout=stdout,
-            stderr=stderr,
-            scad_path=str(scad_path),
-        )
+        stdout = _truncate_text(proc.stdout)
+        stderr = _truncate_text(proc.stderr)
+        if proc.returncode != 0:
+            raise CadError(
+                422,
+                "render_failed",
+                f"OpenSCAD exited with status {proc.returncode}.",
+                returncode=proc.returncode,
+                stdout=stdout,
+                stderr=stderr,
+                scad_path=str(scad_path),
+            )
+        if staged_out.is_symlink() or not staged_out.is_file():
+            raise CadError(
+                422,
+                "render_failed",
+                "OpenSCAD completed without producing an output file.",
+                returncode=proc.returncode,
+                stdout=stdout,
+                stderr=stderr,
+                scad_path=str(scad_path),
+            )
+        data = staged_out.read_bytes()
+        if not data:
+            raise CadError(
+                422,
+                "render_failed",
+                "OpenSCAD produced an empty output file.",
+                returncode=proc.returncode,
+                stdout=stdout,
+                stderr=stderr,
+                scad_path=str(scad_path),
+            )
+    receipt = write_export(output_path, root, data, create_root=paths_equal(root, data_dir_abs))
     return {
         "part_id": part["part_id"],
         "revision": part["revision"],
@@ -441,14 +622,14 @@ def openscad_render(part, args, data_dir, workspace_root, openscad_bin, isolated
         "output_format": fmt,
         "format": fmt,
         "scad_path": str(scad_path),
-        "path": str(output_path),
-        "filename": output_path.name,
-        "size_bytes": size_bytes,
-        "sha256": digest,
+        "path": receipt["path"],
+        "filename": receipt["filename"],
+        "size_bytes": receipt["size_bytes"],
+        "sha256": receipt["sha256"],
         "returncode": proc.returncode,
         "stdout": stdout,
         "stderr": stderr,
-        "command": command,
+        "command": public_command,
         "units": "mm",
     }
 
@@ -465,6 +646,9 @@ _real_import = __import__
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     if level != 0 or name not in _SAFE_MODULES:
         raise ImportError(f"Module '{name}' is not allowed in the CadQuery modeling sandbox.")
+    for item in (fromlist or ()):
+        if not isinstance(item, str) or item.startswith("_") or "__" in item:
+            raise ImportError(f"Import attribute '{item}' is not allowed in the CadQuery modeling sandbox.")
     return _real_import(name, globals, locals, fromlist, 0)
 
 
@@ -490,9 +674,6 @@ _SAFE_BUILTINS = {
     "True": True,
     "False": False,
     "None": None,
-    "Exception": Exception,
-    "ValueError": ValueError,
-    "TypeError": TypeError,
     "__import__": _safe_import,
 }
 
@@ -543,32 +724,36 @@ def _write_temp_text(tmp_root, prefix, suffix, text):
 
 def run_venv_mesh_evaluate(backend, template, params, venv_python, isolated_env, tmp_root, src_root, timeout_seconds=60):
     """Run cadquery/manifold3d tessellation inside the isolated CadQuery venv."""
+    tmp_dir = _ensure_safe_tmp_root(tmp_root)
     eval_script = (
         "import json, sys\n"
-        "src_root, backend, template, params_json = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n"
+        "src_root, backend, template, params_json, out_path = sys.argv[1:6]\n"
         "sys.path.insert(0, src_root)\n"
         "import mesh\n"
         "params = json.loads(params_json)\n"
         "fn = mesh.cadquery_mesh if backend == 'cadquery' else mesh.manifold_mesh\n"
         "geom = fn(template, params)\n"
-        "print(json.dumps({'vertices': geom.vertices, 'faces': geom.faces}))\n"
+        "with open(out_path, 'w', encoding='utf-8') as fh:\n"
+        "    json.dump({'vertices': geom.vertices, 'faces': geom.faces}, fh)\n"
     )
-    runner_tmp = _write_temp_text(tmp_root, "mesh-eval", ".py", eval_script)
-    try:
+    with TemporaryDirectory(dir=str(tmp_dir)) as work_dir:
+        work_path = Path(work_dir)
+        runner_tmp = _write_temp_text(work_path, "mesh-eval", ".py", eval_script)
+        mesh_out = work_path / "mesh.json"
         proc = _run_subprocess_bounded(
-            [str(venv_python), str(runner_tmp), str(src_root), backend, template, json.dumps(params)],
-            cwd=tmp_root,
+            [str(venv_python), "-I", str(runner_tmp), str(src_root), backend, template,
+             json.dumps(params), str(mesh_out)],
+            cwd=work_dir,
             env=isolated_env,
             timeout_seconds=timeout_seconds,
         )
-    finally:
-        try:
-            runner_tmp.unlink()
-        except FileNotFoundError:
-            pass
-    if proc.returncode != 0:
-        raise RuntimeError(_truncate_text(proc.stderr or proc.stdout, 600))
-    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+        if proc.returncode != 0:
+            raise RuntimeError(_truncate_text(proc.stderr or proc.stdout, 600))
+        if mesh_out.is_symlink() or not mesh_out.is_file():
+            raise RuntimeError("Mesh evaluation completed without writing geometry output.")
+        if mesh_out.stat().st_size > MAX_MESH_JSON_BYTES:
+            raise RuntimeError("Evaluated mesh JSON exceeds maximum size budget.")
+        payload = json.loads(mesh_out.read_text(encoding="utf-8"))
     result_mesh = Mesh()
     result_mesh.vertices = [tuple(float(v) for v in pt) for pt in payload["vertices"]]
     result_mesh.faces = [tuple(int(i) for i in f) for f in payload["faces"]]
@@ -580,25 +765,25 @@ def cadquery_execute(part, args, data_dir, workspace_root, venv_python, isolated
     if fmt not in ("stl", "obj", "step"):
         raise CadError(400, "invalid_format", "CadQuery output_format must be stl, obj, or step.")
     timeout_seconds = int(args.get("timeout_seconds", 120))
-    default_dir = str(absolute_path(data_dir) / "exports" / part["part_id"])
+    data_dir_abs = absolute_path(data_dir)
+    tmp_dir = _ensure_safe_tmp_root(tmp_root)
+    default_dir = str(data_dir_abs / "exports" / part["part_id"])
     raw_dir = args.get("output_dir")
     target_dir = default_dir if raw_dir is None else raw_dir
     name = args.get("filename", part["part_id"])
 
-    output_path, root = destination(target_dir, name, "." + fmt, data_dir, workspace_root)
+    output_path, root = destination(target_dir, name, "." + fmt, data_dir_abs, workspace_root)
     _validate_output_target(output_path)
 
-    # Create parent directory safely without following symlinks.
-    with directory_handle(output_path.parent, root, create_root=root == data_dir):
-        pass
-
-    script_tmp = _write_temp_text(tmp_root, "cq-script", ".py", part["script"])
-    runner_tmp = _write_temp_text(tmp_root, "cq-runner", ".py", _CADQUERY_RUNNER)
-    try:
+    with TemporaryDirectory(dir=str(tmp_dir)) as work_dir:
+        work_path = Path(work_dir)
+        script_tmp = _write_temp_text(work_path, "cq-script", ".py", part["script"])
+        runner_tmp = _write_temp_text(work_path, "cq-runner", ".py", _CADQUERY_RUNNER)
+        staged_out = work_path / f"output.{fmt}"
         try:
             proc = _run_subprocess_bounded(
-                [str(venv_python), str(runner_tmp), str(script_tmp), str(output_path), fmt],
-                cwd=output_path.parent,
+                [str(venv_python), "-I", str(runner_tmp), str(script_tmp), str(staged_out), fmt],
+                cwd=work_dir,
                 env=isolated_env,
                 timeout_seconds=timeout_seconds,
             )
@@ -610,44 +795,39 @@ def cadquery_execute(part, args, data_dir, workspace_root, venv_python, isolated
             ) from exc
         except OSError as exc:
             raise CadError(500, "execution_failed", f"Failed to launch CadQuery venv interpreter: {exc}") from exc
-    finally:
-        for temp_file in (script_tmp, runner_tmp):
-            try:
-                temp_file.unlink()
-            except FileNotFoundError:
-                pass
 
-    stdout = _truncate_text(proc.stdout)
-    stderr = _truncate_text(proc.stderr)
-    if proc.returncode != 0:
-        raise CadError(
-            422,
-            "execution_failed",
-            f"CadQuery script exited with status {proc.returncode}.",
-            returncode=proc.returncode,
-            stdout=stdout,
-            stderr=stderr,
-        )
-    _validate_output_target(output_path)
-    if not output_path.is_file():
-        raise CadError(
-            422,
-            "execution_failed",
-            "CadQuery script completed without producing an output file.",
-            returncode=proc.returncode,
-            stdout=stdout,
-            stderr=stderr,
-        )
-    size_bytes, digest = _sha256_file(output_path)
-    if size_bytes == 0:
-        raise CadError(
-            422,
-            "execution_failed",
-            "CadQuery produced an empty output file.",
-            returncode=proc.returncode,
-            stdout=stdout,
-            stderr=stderr,
-        )
+        stdout = _truncate_text(proc.stdout)
+        stderr = _truncate_text(proc.stderr)
+        if proc.returncode != 0:
+            raise CadError(
+                422,
+                "execution_failed",
+                f"CadQuery script exited with status {proc.returncode}.",
+                returncode=proc.returncode,
+                stdout=stdout,
+                stderr=stderr,
+            )
+        if staged_out.is_symlink() or not staged_out.is_file():
+            raise CadError(
+                422,
+                "execution_failed",
+                "CadQuery script completed without producing an output file.",
+                returncode=proc.returncode,
+                stdout=stdout,
+                stderr=stderr,
+            )
+        data = staged_out.read_bytes()
+        if not data:
+            raise CadError(
+                422,
+                "execution_failed",
+                "CadQuery produced an empty output file.",
+                returncode=proc.returncode,
+                stdout=stdout,
+                stderr=stderr,
+            )
+
+    receipt = write_export(output_path, root, data, create_root=paths_equal(root, data_dir_abs))
     return {
         "part_id": part["part_id"],
         "revision": part["revision"],
@@ -655,10 +835,10 @@ def cadquery_execute(part, args, data_dir, workspace_root, venv_python, isolated
         "executable": str(venv_python),
         "output_format": fmt,
         "format": fmt,
-        "path": str(output_path),
-        "filename": output_path.name,
-        "size_bytes": size_bytes,
-        "sha256": digest,
+        "path": receipt["path"],
+        "filename": receipt["filename"],
+        "size_bytes": receipt["size_bytes"],
+        "sha256": receipt["sha256"],
         "returncode": proc.returncode,
         "stdout": stdout,
         "stderr": stderr,
