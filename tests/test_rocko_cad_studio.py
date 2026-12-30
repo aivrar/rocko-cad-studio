@@ -76,7 +76,7 @@ class CadStudioTests(unittest.TestCase):
         names = {tool["name"] for tool in manifest["tools"]}
         self.assertEqual(names, set(cad.TOOLS))
         self.assertEqual(len(names), 15)
-        self.assertEqual(manifest["version"], "0.3.1")
+        self.assertEqual(manifest["version"], "0.3.2")
         self.assertEqual(cad.VERSION, "0.3.1")
         tools_by_name = {tool["name"]: tool for tool in manifest["tools"]}
         self.assertIn("data.write", tools_by_name["export_mesh"]["permissions"])
