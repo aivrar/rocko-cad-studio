@@ -264,6 +264,109 @@
           <ul id="print-checks-list" class="check-list"></ul>
         </section>
 
+        <!-- BOM, Material Cost & Metric Tolerance Table -->
+        <section class="card" aria-labelledby="heading-bom">
+          <div class="card-header">
+            <div>
+              <h2 id="heading-bom">BOM, Material Cost &amp; Tolerances</h2>
+              <p id="bom-source-label" class="card-subtitle">Volume, 7 Materials, Layer Times &amp; M2–M8 Fits</p>
+            </div>
+            <div class="header-actions">
+              <span id="bom-process-badge" class="pill pill-accent">FDM</span>
+              <button id="btn-bom-estimate" type="button" class="btn btn-xs btn-secondary">Estimate</button>
+            </div>
+          </div>
+
+          <div class="bom-controls">
+            <label class="bom-field">
+              <span>Material</span>
+              <select id="bom-material" class="input-select input-sm">
+                <option value="PLA" selected>PLA ($22/kg)</option>
+                <option value="PETG">PETG ($26/kg)</option>
+                <option value="ABS">ABS ($25/kg)</option>
+                <option value="ASA">ASA ($32/kg)</option>
+                <option value="TPU">TPU ($36/kg)</option>
+                <option value="Resin_Standard">Resin Standard ($38/kg)</option>
+                <option value="Resin_Tough">Resin Tough ($58/kg)</option>
+              </select>
+            </label>
+            <label class="bom-field">
+              <span>Layer (mm)</span>
+              <select id="bom-layer-height" class="input-select input-sm">
+                <option value="0.12">0.12 mm (Fine)</option>
+                <option value="0.16">0.16 mm (Quality)</option>
+                <option value="0.2" selected>0.20 mm (Std)</option>
+                <option value="0.28">0.28 mm (Draft)</option>
+              </select>
+            </label>
+            <label class="bom-field">
+              <span>Infill (%)</span>
+              <input id="bom-infill" type="number" class="input-num bom-num" min="0" max="100" step="5" value="20">
+            </label>
+            <label class="bom-field">
+              <span>Qty</span>
+              <input id="bom-quantity" type="number" class="input-num bom-num" min="1" max="1000" step="1" value="1">
+            </label>
+          </div>
+
+          <div class="metrics-grid bom-kpis">
+            <div class="metric-tile">
+              <span class="metric-label">Solid / BBox Vol</span>
+              <strong id="bom-vol-val" class="metric-val">0.00 / 0.00 cm3</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Est. Weight</span>
+              <strong id="bom-weight-val" class="metric-val">0.0 g</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Material Cost</span>
+              <strong id="bom-cost-val" class="metric-val">$0.00</strong>
+            </div>
+            <div class="metric-tile">
+              <span class="metric-label">Est. Print Time</span>
+              <strong id="bom-time-val" class="metric-val">0m (0 layers)</strong>
+            </div>
+          </div>
+
+          <div id="bom-layers-strip" class="bom-layer-strip" aria-label="Print time by layer height"></div>
+
+          <details class="bom-details" open>
+            <summary>Material Cost Matrix (7 Presets)</summary>
+            <div class="bom-table-wrap">
+              <table class="bom-table">
+                <thead>
+                  <tr>
+                    <th>Mat</th>
+                    <th>Mass (g)</th>
+                    <th>Cost ($)</th>
+                    <th>Time</th>
+                  </tr>
+                </thead>
+                <tbody id="bom-materials-tbody"></tbody>
+              </table>
+            </div>
+          </details>
+
+          <details class="bom-details">
+            <summary>Metric Fastener &amp; Fit Tolerances (M2–M8 mm)</summary>
+            <div id="bom-fit-summary" class="bom-fit-strip"></div>
+            <div class="bom-table-wrap">
+              <table class="bom-table">
+                <thead>
+                  <tr>
+                    <th>Size</th>
+                    <th>Tap</th>
+                    <th>Clr C/N/L</th>
+                    <th>Press/Slip/Loose</th>
+                    <th>CBore</th>
+                  </tr>
+                </thead>
+                <tbody id="bom-fasteners-tbody"></tbody>
+              </table>
+            </div>
+          </details>
+        </section>
+
         <!-- Export STL / OBJ / STEP-Plan -->
         <section class="card" aria-labelledby="heading-export">
           <div class="card-header">
@@ -315,7 +418,7 @@
           </div>
 
           <div class="runtime-meta-row">
-            <span>App: <strong id="runtime-version-val">v0.3.0</strong></span>
+            <span>App: <strong id="runtime-version-val">v0.3.4</strong></span>
             <span>DB: <strong id="runtime-db-val">cad_studio.sqlite3</strong></span>
             <span>Units: <strong id="runtime-units-val">mm</strong></span>
           </div>

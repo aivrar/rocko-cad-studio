@@ -2,7 +2,7 @@
   "schema_version": 1,
   "app_id": "rocko-cad-studio",
   "name": "Rocko CAD Studio",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Parametric mechanical CAD and 3D printing workbench with 1-click OpenSCAD, CadQuery, and FreeCAD engines.",
   "tier": 2,
   "isolate_from_shared": true,
@@ -2095,6 +2095,67 @@
           "stdout": {"type": "string"},
           "stderr": {"type": "string"},
           "units": {"type": "string"}
+        },
+        "required": ["ok"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bom_estimate",
+      "description": "Estimate bounding and solid volume (cm3), filament/resin weight and cost across material presets, print time by layer height and infill, and M2..M8 metric fastener & fit tolerances.",
+      "handler": "python",
+      "permissions": ["data.read"],
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "part_id": {"type": "string"},
+          "assembly_part_ids": {"type": "array", "items": {"type": "string"}},
+          "template": {"type": "string", "enum": ["planetary_flange", "enclosure", "l_bracket", "mounting_plate", "spacer_ring"]},
+          "bounding_box_mm": {"type": "array", "items": {"type": "number", "minimum": 0.1, "maximum": 10000}},
+          "solid_volume_cm3": {"type": "number", "minimum": 0.001, "maximum": 1000000},
+          "material": {"type": "string", "enum": ["PLA", "PETG", "ABS", "ASA", "TPU", "Resin_Standard", "Resin_Tough"]},
+          "layer_height_mm": {"type": "number", "enum": [0.12, 0.16, 0.2, 0.28], "minimum": 0.12, "maximum": 0.28},
+          "infill_percent": {"type": "number", "minimum": 0, "maximum": 100},
+          "wall_loops": {"type": "integer", "minimum": 1, "maximum": 12},
+          "quantity": {"type": "integer", "minimum": 1, "maximum": 1000},
+          "cost_per_kg_usd": {"type": "number", "minimum": 1, "maximum": 1000},
+          "fastener_sizes": {"type": "array", "items": {"type": "string", "enum": ["M2", "M2.5", "M3", "M4", "M5", "M6", "M8"]}}
+        },
+        "required": [],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {"type": "boolean"},
+          "status": {"type": "integer"},
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {"type": "string"},
+              "message": {"type": "string"},
+              "status": {"type": "integer"}
+            },
+            "required": ["code", "message", "status"],
+            "additionalProperties": true
+          },
+          "part_id": {"type": "string"},
+          "revision": {"type": "integer"},
+          "source": {"type": "string"},
+          "units": {"type": "string"},
+          "quantity": {"type": "integer"},
+          "bounding_box_mm": {"type": "array", "items": {"type": "number"}},
+          "bounding_volume_cm3": {"type": "number"},
+          "solid_volume_cm3": {"type": "number"},
+          "surface_area_cm2": {"type": "number"},
+          "bounding_fill_ratio_pct": {"type": "number"},
+          "settings": {"type": "object", "properties": {}, "additionalProperties": true},
+          "estimate": {"type": "object", "properties": {}, "additionalProperties": true},
+          "material_comparison": {"type": "array", "items": {"type": "object", "properties": {}, "additionalProperties": true}},
+          "print_time_by_layer_height": {"type": "array", "items": {"type": "object", "properties": {}, "additionalProperties": true}},
+          "fastener_tolerances": {"type": "array", "items": {"type": "object", "properties": {}, "additionalProperties": true}},
+          "fit_tolerances_mm": {"type": "object", "properties": {}, "additionalProperties": true},
+          "items": {"type": "array", "items": {"type": "object", "properties": {}, "additionalProperties": true}}
         },
         "required": ["ok"],
         "additionalProperties": false

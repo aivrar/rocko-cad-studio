@@ -30,6 +30,7 @@ export const TOOL_NAMES = Object.freeze([
   'script_save',
   'mesh_evaluate',
   'printability_check',
+  'bom_estimate',
   'export_mesh',
   'openscad_plan',
   'openscad_render',
@@ -38,6 +39,28 @@ export const TOOL_NAMES = Object.freeze([
   'backend_remove',
   'preflight',
   'runtime_status',
+]);
+
+const BOM_MATERIAL_PRESETS = Object.freeze([
+  { material: 'PLA', process: 'FDM', density: 1.24, costKg: 22.0, speed: 1.0, waste: 1.05 },
+  { material: 'PETG', process: 'FDM', density: 1.27, costKg: 26.0, speed: 0.85, waste: 1.05 },
+  { material: 'ABS', process: 'FDM', density: 1.04, costKg: 25.0, speed: 0.88, waste: 1.06 },
+  { material: 'ASA', process: 'FDM', density: 1.07, costKg: 32.0, speed: 0.85, waste: 1.06 },
+  { material: 'TPU', process: 'FDM', density: 1.21, costKg: 36.0, speed: 0.55, waste: 1.05 },
+  { material: 'Resin_Standard', process: 'SLA', density: 1.12, costKg: 38.0, speed: 1.0, waste: 1.08 },
+  { material: 'Resin_Tough', process: 'SLA', density: 1.18, costKg: 58.0, speed: 0.82, waste: 1.08 },
+]);
+
+const BOM_LAYER_HEIGHTS = Object.freeze([0.12, 0.16, 0.2, 0.28]);
+
+const BOM_FASTENERS_FALLBACK = Object.freeze([
+  { size: 'M2', tap_drill_mm: 1.6, clearance_close_mm: 2.2, clearance_normal_mm: 2.4, clearance_loose_mm: 2.6, press_fit_hole_mm: 2.05, slip_fit_hole_mm: 2.2, loose_fit_hole_mm: 2.45, cbore_dia_mm: 4.4 },
+  { size: 'M2.5', tap_drill_mm: 2.05, clearance_close_mm: 2.7, clearance_normal_mm: 2.9, clearance_loose_mm: 3.1, press_fit_hole_mm: 2.55, slip_fit_hole_mm: 2.7, loose_fit_hole_mm: 2.95, cbore_dia_mm: 5.1 },
+  { size: 'M3', tap_drill_mm: 2.5, clearance_close_mm: 3.2, clearance_normal_mm: 3.4, clearance_loose_mm: 3.6, press_fit_hole_mm: 3.05, slip_fit_hole_mm: 3.2, loose_fit_hole_mm: 3.5, cbore_dia_mm: 6.0 },
+  { size: 'M4', tap_drill_mm: 3.3, clearance_close_mm: 4.3, clearance_normal_mm: 4.5, clearance_loose_mm: 4.8, press_fit_hole_mm: 4.05, slip_fit_hole_mm: 4.25, loose_fit_hole_mm: 4.55, cbore_dia_mm: 7.6 },
+  { size: 'M5', tap_drill_mm: 4.2, clearance_close_mm: 5.3, clearance_normal_mm: 5.5, clearance_loose_mm: 5.8, press_fit_hole_mm: 5.05, slip_fit_hole_mm: 5.25, loose_fit_hole_mm: 5.6, cbore_dia_mm: 9.2 },
+  { size: 'M6', tap_drill_mm: 5.0, clearance_close_mm: 6.4, clearance_normal_mm: 6.6, clearance_loose_mm: 7.0, press_fit_hole_mm: 6.05, slip_fit_hole_mm: 6.3, loose_fit_hole_mm: 6.65, cbore_dia_mm: 10.8 },
+  { size: 'M8', tap_drill_mm: 6.8, clearance_close_mm: 8.4, clearance_normal_mm: 9.0, clearance_loose_mm: 10.0, press_fit_hole_mm: 8.05, slip_fit_hole_mm: 8.3, loose_fit_hole_mm: 8.7, cbore_dia_mm: 14.0 },
 ]);
 
 const CAD_ENGINES_CATALOG = Object.freeze([
@@ -623,7 +646,7 @@ export function normalizePrintabilityPayload(res, localMetrics, params, template
 
 export function normalizeRuntimePayload(res, prevInfo = null) {
   const src = isPlainObject(res) ? res : {};
-  const version = String(src.version || src.app_version || prevInfo?.version || '0.3.0');
+  const version = String(src.version || src.app_version || prevInfo?.version || '0.3.4');
   const units = String(src.units || prevInfo?.units || 'mm');
 
   let dbLabel = prevInfo?.dbLabel || 'cad_studio.sqlite3 (ok)';
@@ -820,6 +843,22 @@ export function createCadStudioApp(doc = document, win = window) {
     meterBedZ: doc.getElementById('meter-bed-z'),
     printChecksList: doc.getElementById('print-checks-list'),
 
+    bomSourceLabel: doc.getElementById('bom-source-label'),
+    bomProcessBadge: doc.getElementById('bom-process-badge'),
+    btnBomEstimate: doc.getElementById('btn-bom-estimate'),
+    bomMaterial: doc.getElementById('bom-material'),
+    bomLayerHeight: doc.getElementById('bom-layer-height'),
+    bomInfill: doc.getElementById('bom-infill'),
+    bomQuantity: doc.getElementById('bom-quantity'),
+    bomVolVal: doc.getElementById('bom-vol-val'),
+    bomWeightVal: doc.getElementById('bom-weight-val'),
+    bomCostVal: doc.getElementById('bom-cost-val'),
+    bomTimeVal: doc.getElementById('bom-time-val'),
+    bomLayersStrip: doc.getElementById('bom-layers-strip'),
+    bomMaterialsTbody: doc.getElementById('bom-materials-tbody'),
+    bomFitSummary: doc.getElementById('bom-fit-summary'),
+    bomFastenersTbody: doc.getElementById('bom-fasteners-tbody'),
+
     exportFormat: doc.getElementById('export-format'),
     exportOutputDir: doc.getElementById('export-output-dir'),
     btnExportMesh: doc.getElementById('btn-export-mesh'),
@@ -1010,6 +1049,7 @@ export function createCadStudioApp(doc = document, win = window) {
     viewport.setMesh(meshData, autoFit);
     updateViewportHud();
     renderLocalPrintabilityFallback();
+    renderLocalBomFallback();
   }
 
   function updateViewportHud() {
@@ -1261,6 +1301,191 @@ export function createCadStudioApp(doc = document, win = window) {
       state.template
     );
     renderPrintabilityReport(report);
+  }
+
+  function formatBomMinutes(mins) {
+    const total = Math.max(1, Math.round(Number(mins) || 0));
+    const h = Math.floor(total / 60);
+    const m = total % 60;
+    return h > 0 ? `${h}h ${String(m).padStart(2, '0')}m` : `${m}m`;
+  }
+
+  function readBomInputs() {
+    const material = dom.bomMaterial ? dom.bomMaterial.value : 'PLA';
+    const rawLh = dom.bomLayerHeight ? Number.parseFloat(dom.bomLayerHeight.value) : 0.2;
+    const layerHeightMm = BOM_LAYER_HEIGHTS.includes(rawLh) ? rawLh : 0.2;
+    const rawInfill = dom.bomInfill ? Number.parseFloat(dom.bomInfill.value) : 20;
+    const infillPercent = Number.isFinite(rawInfill) ? Math.min(100, Math.max(0, rawInfill)) : 20;
+    const rawQty = dom.bomQuantity ? Number.parseInt(dom.bomQuantity.value, 10) : 1;
+    const quantity = Number.isFinite(rawQty) ? Math.min(1000, Math.max(1, rawQty)) : 1;
+    return { material, layerHeightMm, infillPercent, quantity };
+  }
+
+  function computeLocalBomFallback() {
+    const { material, layerHeightMm, infillPercent, quantity } = readBomInputs();
+    const bbox = state.meshStatsOverride?.bbox_size || state.activeMesh?.metrics?.bounding_box?.size || [66, 66, 54];
+    const [bx, by, bz] = bbox.map((v) => Math.max(0.1, Number(v) || 0));
+    const bboxVol = (bx * by * bz) / 1000.0;
+    const solidVol = Math.max(
+      0.01,
+      Number(state.meshStatsOverride?.volume_cm3 ?? state.activeMesh?.metrics?.volume_cm3 ?? bboxVol * 0.35)
+    );
+    const surfAreaCm2 = (2 * (bx * by + by * bz + bz * bx) / 100.0) * Math.pow(Math.min(1, solidVol / Math.max(0.01, bboxVol)), 2 / 3);
+    const infillFrac = infillPercent / 100.0;
+
+    const calcFor = (p, lh) => {
+      const shell = p.process === 'SLA'
+        ? (infillFrac >= 0.999 ? solidVol : Math.min(solidVol, surfAreaCm2 * 0.2 * 0.65))
+        : Math.min(solidVol, surfAreaCm2 * 0.126 * 0.65);
+      const eff = p.process === 'SLA' && infillFrac >= 0.999
+        ? solidVol
+        : shell + Math.max(0, solidVol - shell) * infillFrac;
+      const unitG = eff * p.density * p.waste;
+      const totG = unitG * quantity;
+      const unitCost = (unitG / 1000.0) * p.costKg;
+      const totCost = (totG / 1000.0) * p.costKg;
+      const layerRatio = bz / lh;
+      const layers = Math.max(1, Math.ceil(layerRatio - Number.EPSILON * layerRatio));
+      let mins;
+      if (p.process === 'SLA') {
+        const bot = Math.min(6, layers);
+        const norm = Math.max(0, layers - bot);
+        const plateS = bot * 28 + norm * (2.6 / p.speed + 4.6) + 180;
+        mins = (plateS * Math.max(1, Math.ceil(quantity / 4))) / 60.0;
+      } else {
+        const pathMm = (eff * 1000.0 * quantity) / Math.max(0.01, 0.42 * lh);
+        const spd = 46.0 * p.speed * (lh <= 0.16 ? 0.9 : 1.0);
+        mins = (pathMm / Math.max(5, spd) + layers * (1.8 + 0.45 * Math.min(quantity, 10)) + 210) / 60.0;
+      }
+      return {
+        material: p.material,
+        process: p.process,
+        unit_weight_g: Math.round(unitG * 1000) / 1000,
+        total_weight_g: Math.round(totG * 1000) / 1000,
+        unit_cost_usd: Math.round(unitCost * 10000) / 10000,
+        total_cost_usd: Math.round(totCost * 10000) / 10000,
+        layer_count: layers,
+        print_time_minutes: Math.round(mins * 10) / 10,
+        print_time_formatted: formatBomMinutes(mins),
+      };
+    };
+
+    const chosenPreset = BOM_MATERIAL_PRESETS.find((p) => p.material === material) || BOM_MATERIAL_PRESETS[0];
+    const sel = calcFor(chosenPreset, layerHeightMm);
+    return {
+      source: state.partId ? `part:${state.template}` : `preview:${state.template}`,
+      quantity,
+      bounding_volume_cm3: Math.round(bboxVol * 10000) / 10000,
+      solid_volume_cm3: Math.round(solidVol * 10000) / 10000,
+      settings: { material: chosenPreset.material, process: chosenPreset.process, layer_height_mm: layerHeightMm, infill_percent: infillPercent },
+      estimate: sel,
+      material_comparison: BOM_MATERIAL_PRESETS.map((p) => calcFor(p, layerHeightMm)),
+      print_time_by_layer_height: BOM_LAYER_HEIGHTS.map((lh) => {
+        const c = calcFor(chosenPreset, lh);
+        return { layer_height_mm: lh, layer_count: c.layer_count, print_time_formatted: c.print_time_formatted };
+      }),
+      fastener_tolerances: BOM_FASTENERS_FALLBACK,
+      fit_tolerances_mm: {
+        fdm: { press_fit: { diametral_clearance_mm: 0.1 }, slip_fit: { diametral_clearance_mm: 0.3 }, loose_fit: { diametral_clearance_mm: 0.5 } },
+        sla_resin: { press_fit: { diametral_clearance_mm: 0.05 }, slip_fit: { diametral_clearance_mm: 0.15 }, loose_fit: { diametral_clearance_mm: 0.3 } },
+      },
+    };
+  }
+
+  function renderBomReport(report) {
+    if (!report) return;
+    const settings = report.settings || {};
+    const est = report.estimate || {};
+    const qty = Number(report.quantity) || 1;
+    const activeMat = String(settings.material || 'PLA');
+    const activeLh = Number(settings.layer_height_mm || 0.2);
+
+    if (dom.bomSourceLabel) {
+      dom.bomSourceLabel.textContent = `${report.source || 'part'} · ${qty}x · ${Number(settings.infill_percent ?? 20).toFixed(0)}% infill`;
+    }
+    if (dom.bomProcessBadge) {
+      const proc = String(settings.process || 'FDM');
+      dom.bomProcessBadge.textContent = proc;
+      dom.bomProcessBadge.className = proc === 'SLA' ? 'pill pill-warn' : 'pill pill-accent';
+    }
+    if (dom.bomVolVal) {
+      dom.bomVolVal.textContent = `${Number(report.solid_volume_cm3 || 0).toFixed(2)} / ${Number(report.bounding_volume_cm3 || 0).toFixed(2)} cm3`;
+    }
+    if (dom.bomWeightVal) {
+      const uG = Number(est.unit_weight_g || 0).toFixed(1);
+      const tG = Number(est.total_weight_g || 0).toFixed(1);
+      dom.bomWeightVal.textContent = qty > 1 ? `${tG} g (${uG} g ea)` : `${uG} g`;
+    }
+    if (dom.bomCostVal) {
+      const uC = Number(est.unit_cost_usd || 0).toFixed(2);
+      const tC = Number(est.total_cost_usd || 0).toFixed(2);
+      dom.bomCostVal.textContent = qty > 1 ? `$${tC} ($${uC} ea)` : `$${uC}`;
+    }
+    if (dom.bomTimeVal) {
+      dom.bomTimeVal.textContent = `${est.print_time_formatted || '0m'} (${est.layer_count || 0} layers)`;
+    }
+
+    if (dom.bomLayersStrip) {
+      const chips = (report.print_time_by_layer_height || []).map((row) =>
+        el(
+          'div',
+          {
+            className: Math.abs(Number(row.layer_height_mm) - activeLh) < 0.005 ? 'bom-layer-chip active' : 'bom-layer-chip',
+          },
+          [
+            el('span', { text: `${Number(row.layer_height_mm).toFixed(2)} mm` }),
+            el('strong', { text: row.print_time_formatted || '0m' }),
+          ]
+        )
+      );
+      replaceChildrenSafe(dom.bomLayersStrip, chips);
+    }
+
+    if (dom.bomMaterialsTbody) {
+      const rows = (report.material_comparison || []).map((m) =>
+        el('tr', { className: m.material === activeMat ? 'is-selected' : '' }, [
+          el('td', { text: m.material.replace('_', ' ') }),
+          el('td', { text: Number(m.total_weight_g ?? m.unit_weight_g ?? 0).toFixed(1) }),
+          el('td', { text: `$${Number(m.total_cost_usd ?? m.unit_cost_usd ?? 0).toFixed(2)}` }),
+          el('td', { text: m.print_time_formatted || '0m' }),
+        ])
+      );
+      replaceChildrenSafe(dom.bomMaterialsTbody, rows);
+    }
+
+    if (dom.bomFitSummary) {
+      const fit = report.fit_tolerances_mm || {};
+      const fdm = fit.fdm || {};
+      const sla = fit.sla_resin || {};
+      const pills = [
+        el('span', { className: 'pill', text: `FDM Press +${Number(fdm.press_fit?.diametral_clearance_mm ?? 0.1).toFixed(2)}` }),
+        el('span', { className: 'pill', text: `Slip +${Number(fdm.slip_fit?.diametral_clearance_mm ?? 0.3).toFixed(2)}` }),
+        el('span', { className: 'pill', text: `Loose +${Number(fdm.loose_fit?.diametral_clearance_mm ?? 0.5).toFixed(2)}` }),
+        el('span', { className: 'pill pill-accent', text: `SLA Slip +${Number(sla.slip_fit?.diametral_clearance_mm ?? 0.15).toFixed(2)}` }),
+      ];
+      replaceChildrenSafe(dom.bomFitSummary, pills);
+    }
+
+    if (dom.bomFastenersTbody) {
+      const rows = (report.fastener_tolerances || BOM_FASTENERS_FALLBACK).map((f) =>
+        el('tr', {}, [
+          el('td', { text: f.size }),
+          el('td', { text: Number(f.tap_drill_mm).toFixed(2) }),
+          el('td', {
+            text: `${Number(f.clearance_close_mm).toFixed(1)}/${Number(f.clearance_normal_mm).toFixed(1)}/${Number(f.clearance_loose_mm).toFixed(1)}`,
+          }),
+          el('td', {
+            text: `${Number(f.press_fit_hole_mm).toFixed(2)}/${Number(f.slip_fit_hole_mm).toFixed(2)}/${Number(f.loose_fit_hole_mm).toFixed(2)}`,
+          }),
+          el('td', { text: Number(f.cbore_dia_mm).toFixed(1) }),
+        ])
+      );
+      replaceChildrenSafe(dom.bomFastenersTbody, rows);
+    }
+  }
+
+  function renderLocalBomFallback() {
+    renderBomReport(computeLocalBomFallback());
   }
 
   function renderEngineOutput(lines, tone = 'info') {
@@ -1759,6 +1984,7 @@ export function createCadStudioApp(doc = document, win = window) {
       applyNormalizedPart(norm, false);
       pushActivity('param_update', `Saved mm parameters -> rev #${norm.revision}`);
       await checkPrintability(true);
+      await estimateBom(true);
     } catch (err) {
       if (err instanceof BridgeError && (err.status === 409 || err.isRevisionConflict)) {
         const latestHint = err.currentRevision !== null ? ` (server rev #${err.currentRevision})` : '';
@@ -1937,6 +2163,49 @@ export function createCadStudioApp(doc = document, win = window) {
       pushActivity('printability_check', `Error (${err.status || err.code}): ${err.message}`);
       if (!quiet) {
         showGlobalBanner(`printability_check failed: ${err.message}`, 'err');
+      }
+    }
+  }
+
+  async function estimateBom(quiet = false) {
+    const { material, layerHeightMm, infillPercent, quantity } = readBomInputs();
+    if (isStandalonePreview()) {
+      const localRep = computeLocalBomFallback();
+      renderBomReport(localRep);
+      if (!quiet) {
+        pushActivity(
+          'bom_estimate',
+          `${material} ${layerHeightMm}mm ${infillPercent}% -> ${localRep.estimate.total_weight_g.toFixed(1)} g ($${localRep.estimate.total_cost_usd.toFixed(2)}) · ${localRep.estimate.print_time_formatted}`
+        );
+      }
+      return;
+    }
+
+    try {
+      const payload = {
+        material,
+        layer_height_mm: layerHeightMm,
+        infill_percent: infillPercent,
+        quantity,
+      };
+      if (state.partId) {
+        payload.part_id = state.partId;
+      } else {
+        payload.template = state.template;
+      }
+      const res = await bridge.invoke('bom_estimate', payload);
+      renderBomReport(res);
+      if (!quiet) {
+        const est = res.estimate || {};
+        pushActivity(
+          'bom_estimate',
+          `${material} (${layerHeightMm}mm, ${infillPercent}%) -> ${Number(est.total_weight_g || 0).toFixed(1)} g ($${Number(est.total_cost_usd || 0).toFixed(2)}) · ${est.print_time_formatted || ''}`
+        );
+      }
+    } catch (err) {
+      pushActivity('bom_estimate', `Error (${err.status || err.code}): ${err.message}`);
+      if (!quiet) {
+        showGlobalBanner(`bom_estimate failed: ${err.message}`, 'err');
       }
     }
   }
@@ -2158,6 +2427,7 @@ export function createCadStudioApp(doc = document, win = window) {
       if (state.partId) {
         await checkPrintability(true);
       }
+      await estimateBom(true);
     } finally {
       state.bootstrapping = false;
       updateHeaderBadges();
@@ -2381,8 +2651,12 @@ export function createCadStudioApp(doc = document, win = window) {
 
     dom.btnScriptSave?.addEventListener('click', () => saveCadQueryScript());
 
-    // Printability, Export, Runtime, CAD Engines, Activity Log
+    // Printability, BOM, Export, Runtime, CAD Engines, Activity Log
     dom.btnPrintabilityCheck?.addEventListener('click', () => checkPrintability(false));
+    dom.btnBomEstimate?.addEventListener('click', () => estimateBom(false));
+    for (const ctrl of [dom.bomMaterial, dom.bomLayerHeight, dom.bomInfill, dom.bomQuantity]) {
+      ctrl?.addEventListener('change', () => estimateBom(true));
+    }
     dom.btnExportMesh?.addEventListener('click', () => exportPartMesh());
     dom.btnDownloadLocal?.addEventListener('click', () => downloadLocalPreviewFile());
     dom.btnRuntimeStatus?.addEventListener('click', () => probeRuntimeStatus());
@@ -2422,6 +2696,7 @@ export function createCadStudioApp(doc = document, win = window) {
     saveCadQueryScript,
     evaluateMesh,
     checkPrintability,
+    estimateBom,
     exportPartMesh,
     runPreflight,
     installCadEngine,

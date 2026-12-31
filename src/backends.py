@@ -404,7 +404,7 @@ def _fetch_json(url, timeout=30):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Rocko-CAD-Studio/0.3.3",
+            "User-Agent": "Rocko-CAD-Studio/0.3.4",
             "Accept": "application/vnd.github+json",
         },
     )
@@ -422,7 +422,7 @@ def _fetch_json(url, timeout=30):
 
 def _fetch_text(url, timeout=30, max_bytes=262144):
     _validate_download_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "Rocko-CAD-Studio/0.3.3"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Rocko-CAD-Studio/0.3.4"})
     opener = _http_opener()
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -501,7 +501,7 @@ def _download_file(url, dest_path, tmp_root, timeout=DEFAULT_INSTALL_TIMEOUT, ma
     tmp_file = tmp_root / (".dl-" + uuid4().hex + ".part")
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Rocko-CAD-Studio/0.3.3"},
+        headers={"User-Agent": "Rocko-CAD-Studio/0.3.4"},
     )
     opener = _http_opener()
     digest = hashlib.sha256()

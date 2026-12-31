@@ -19,13 +19,14 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 import backends
+import bom
 import exports
 import mesh
 import storage
 from storage import CadError
 
 
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 DB_PATH = SRC_ROOT.parent / "data" / storage.DB_NAME
 RESPONSE_LIMIT = 35_800
 SCRIPT_LIMIT = 8_192
@@ -588,13 +589,149 @@ def runtime_status(args, context):
                               opt_in_required=True))
 
 
+def bom_estimate(args, context):
+    has_part = "part_id" in args
+    has_asm = "assembly_part_ids" in args
+    has_tpl = "template" in args
+    has_custom = ("bounding_box_mm" in args) or ("solid_volume_cm3" in args)
+    selected_sources = sum(int(flag) for flag in (has_part, has_asm, has_tpl, has_custom))
+    if selected_sources > 1:
+        raise ValueError("Provide at most one geometry source: part_id, assembly_part_ids, template, or custom dimensions.")
+
+    material = args.get("material", "PLA")
+    layer_height_mm = float(args.get("layer_height_mm", 0.20))
+    infill_percent = float(args.get("infill_percent", 20.0))
+    wall_loops = int(args.get("wall_loops", 3))
+    quantity = int(args.get("quantity", 1))
+    cost_per_kg_usd = args.get("cost_per_kg_usd")
+    fastener_sizes = args.get("fastener_sizes")
+
+    part_meta = {}
+    items = []
+    if has_asm:
+        raw_ids = args["assembly_part_ids"]
+        if not raw_ids:
+            raise ValueError("assembly_part_ids must contain at least one part_id.")
+        for pid in raw_ids:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pid):
+                raise ValueError("Invalid part ID in assembly_part_ids.")
+        total_solid = 0.0
+        total_area = 0.0
+        total_x = max_y = max_z = 0.0
+        with storage.database(part_path(context)) as connection:
+            for pid in raw_ids:
+                part = storage.get(connection, pid)
+                geom = mesh.tessellate(part["template"], part["params"])
+                st = mesh.stats(geom)
+                area = bom.mesh_surface_area_cm2(geom)
+                sx, sy, sz = st["bounding_box_mm"]["size"]
+                total_solid += st["volume_cm3"]
+                total_area += area
+                # No transforms are supplied. Lay parts side by side along X.
+                total_x += sx
+                max_y = max(max_y, sy)
+                max_z = max(max_z, sz)
+                items.append(
+                    {
+                        "part_id": part["part_id"],
+                        "name": part["name"],
+                        "template": part["template"],
+                        "revision": part["revision"],
+                        "bounding_box_mm": [round(sx, 4), round(sy, 4), round(sz, 4)],
+                        "solid_volume_cm3": round(st["volume_cm3"], 4),
+                        "surface_area_cm2": area,
+                    }
+                )
+        bbox = (total_x, max_y, max_z)
+        solid_cm3 = total_solid
+        area_cm2 = total_area
+        source_label = f"assembly:{len(raw_ids)}_parts"
+    elif has_part:
+        part = load_part(args, context)
+        geom = mesh.tessellate(part["template"], part["params"])
+        st = mesh.stats(geom)
+        area = bom.mesh_surface_area_cm2(geom)
+        sx, sy, sz = st["bounding_box_mm"]["size"]
+        bbox = (sx, sy, sz)
+        solid_cm3 = st["volume_cm3"]
+        area_cm2 = area
+        source_label = f"part:{part['template']}"
+        part_meta = {"part_id": part["part_id"], "revision": part["revision"]}
+        items.append(
+            {
+                "part_id": part["part_id"],
+                "name": part["name"],
+                "template": part["template"],
+                "revision": part["revision"],
+                "bounding_box_mm": [round(sx, 4), round(sy, 4), round(sz, 4)],
+                "solid_volume_cm3": round(solid_cm3, 4),
+                "surface_area_cm2": area,
+            }
+        )
+    elif has_tpl:
+        tpl = args["template"]
+        params = mesh.TEMPLATES[tpl]
+        geom = mesh.tessellate(tpl, params)
+        st = mesh.stats(geom)
+        area = bom.mesh_surface_area_cm2(geom)
+        bbox = tuple(st["bounding_box_mm"]["size"])
+        solid_cm3 = st["volume_cm3"]
+        area_cm2 = area
+        source_label = f"template:{tpl}"
+    elif has_custom:
+        if "bounding_box_mm" in args:
+            raw_bbox = args["bounding_box_mm"]
+            if len(raw_bbox) != 3 or any(type(v) not in (int, float) or not 0.1 <= v <= 10_000 for v in raw_bbox):
+                raise ValueError("bounding_box_mm must contain three dimensions (0.1..10000 mm).")
+            bbox = (float(raw_bbox[0]), float(raw_bbox[1]), float(raw_bbox[2]))
+            bbox_vol = (bbox[0] * bbox[1] * bbox[2]) / 1000.0
+            solid_cm3 = float(args["solid_volume_cm3"]) if "solid_volume_cm3" in args else bbox_vol * 0.35
+            if solid_cm3 > bbox_vol * (1 + 1e-12):
+                raise ValueError("Solid volume exceeds the bounding box.")
+            bbox_area_cm2 = 2.0 * (bbox[0] * bbox[1] + bbox[1] * bbox[2] + bbox[2] * bbox[0]) / 100.0
+            ratio = max(0.05, min(1.0, solid_cm3 / bbox_vol))
+            area_cm2 = bbox_area_cm2 * (ratio ** (2.0 / 3.0))
+        else:
+            solid_cm3 = float(args["solid_volume_cm3"])
+            side_mm = (solid_cm3 * 1000.0) ** (1.0 / 3.0)
+            bbox = (side_mm, side_mm, side_mm)
+            area_cm2 = 6.0 * ((side_mm / 10.0) ** 2)
+        source_label = "custom_dimensions"
+    else:
+        tpl = "planetary_flange"
+        geom = mesh.tessellate(tpl, mesh.TEMPLATES[tpl])
+        st = mesh.stats(geom)
+        area = bom.mesh_surface_area_cm2(geom)
+        bbox = tuple(st["bounding_box_mm"]["size"])
+        solid_cm3 = st["volume_cm3"]
+        area_cm2 = area
+        source_label = f"reference:{tpl}"
+
+    report = bom.estimate_bom(
+        source=source_label,
+        bounding_box_mm=bbox,
+        solid_volume_cm3=solid_cm3,
+        surface_area_cm2=area_cm2,
+        material=material,
+        layer_height_mm=layer_height_mm,
+        infill_percent=infill_percent,
+        wall_loops=wall_loops,
+        quantity=quantity,
+        cost_per_kg_usd=cost_per_kg_usd,
+        fastener_sizes=fastener_sizes,
+        items=items,
+    )
+    return {**part_meta, **report}
+
+
 TOOLS = {
     "part_list": part_list, "part_create": part_create, "part_get": part_get,
     "param_update": param_update, "script_save": script_save, "mesh_evaluate": mesh_evaluate,
-    "printability_check": printability_check, "export_mesh": export_mesh,
-    "openscad_plan": openscad_plan, "openscad_render": openscad_render_tool,
-    "cadquery_execute": cadquery_execute_tool, "backend_install": backend_install_tool,
-    "backend_remove": backend_remove_tool, "preflight": preflight, "runtime_status": runtime_status,
+    "printability_check": printability_check, "bom_estimate": bom_estimate,
+    "export_mesh": export_mesh, "openscad_plan": openscad_plan,
+    "openscad_render": openscad_render_tool, "cadquery_execute": cadquery_execute_tool,
+    "backend_install": backend_install_tool, "backend_remove": backend_remove_tool,
+    "preflight": preflight, "runtime_status": runtime_status,
 }
 
 

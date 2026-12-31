@@ -75,9 +75,9 @@ class CadStudioTests(unittest.TestCase):
         self.assertFalse(manifest["python"]["allow_source_builds"])
         names = {tool["name"] for tool in manifest["tools"]}
         self.assertEqual(names, set(cad.TOOLS))
-        self.assertEqual(len(names), 15)
-        self.assertEqual(manifest["version"], "0.3.3")
-        self.assertEqual(cad.VERSION, "0.3.3")
+        self.assertEqual(len(names), 16)
+        self.assertEqual(manifest["version"], "0.3.4")
+        self.assertEqual(cad.VERSION, "0.3.4")
         tools_by_name = {tool["name"]: tool for tool in manifest["tools"]}
         self.assertIn("data.write", tools_by_name["export_mesh"]["permissions"])
         self.assertIn("data.write", tools_by_name["openscad_plan"]["permissions"])
