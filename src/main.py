@@ -26,7 +26,7 @@ import storage
 from storage import CadError
 
 
-VERSION = "0.3.4"
+VERSION = "0.3.5"
 DB_PATH = SRC_ROOT.parent / "data" / storage.DB_NAME
 RESPONSE_LIMIT = 35_800
 SCRIPT_LIMIT = 8_192
@@ -564,7 +564,7 @@ def cadquery_execute_tool(args, context):
 
 def preflight(args, context):
     base_dir = data_root(context)
-    engines = backends.detect_all_engines(base_dir)
+    engines = backends.detect_all_engines(base_dir, allow_repair=not bool(context.get("read_only")))
     result = dict(backends=backend_status(base_dir, engines=engines), engines=engines,
                   units="mm", ready=True, warnings=[])
     if "part_id" in args:
@@ -578,7 +578,7 @@ def preflight(args, context):
 def runtime_status(args, context):
     path = storage.database_path(part_path(context))
     base_dir = backends.validate_data_dir(path.parent)
-    engines = backends.detect_all_engines(base_dir)
+    engines = backends.detect_all_engines(base_dir, allow_repair=not bool(context.get("read_only")))
     with storage.database(path) as connection:
         initialized = connection is not None
         health = connection.execute("PRAGMA quick_check(1)").fetchone()[0] if initialized else "ok"

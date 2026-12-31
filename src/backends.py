@@ -404,7 +404,7 @@ def _fetch_json(url, timeout=30):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Rocko-CAD-Studio/0.3.4",
+            "User-Agent": "Rocko-CAD-Studio/0.3.5",
             "Accept": "application/vnd.github+json",
         },
     )
@@ -422,7 +422,7 @@ def _fetch_json(url, timeout=30):
 
 def _fetch_text(url, timeout=30, max_bytes=262144):
     _validate_download_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "Rocko-CAD-Studio/0.3.4"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Rocko-CAD-Studio/0.3.5"})
     opener = _http_opener()
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -501,7 +501,7 @@ def _download_file(url, dest_path, tmp_root, timeout=DEFAULT_INSTALL_TIMEOUT, ma
     tmp_file = tmp_root / (".dl-" + uuid4().hex + ".part")
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Rocko-CAD-Studio/0.3.4"},
+        headers={"User-Agent": "Rocko-CAD-Studio/0.3.5"},
     )
     opener = _http_opener()
     digest = hashlib.sha256()
@@ -802,32 +802,75 @@ def _link_managed_binary(bin_path, target_bin, backend_dir):
     return bin_path
 
 
-def _write_exec_wrapper(bin_path, target_bin, appdir=None):
+_APPDIR_LIB_SUBDIRS = (
+    Path("usr") / "lib",
+    Path("usr") / "lib" / "x86_64-linux-gnu",
+    Path("lib"),
+    Path("lib") / "x86_64-linux-gnu",
+)
+
+
+def _ensure_appdir_executable(appdir, target_bin, backend_dir):
+    """Ensure extracted AppImage binary and AppRun have executable permissions (0755)."""
+    backend_resolved = backend_dir.resolve()
+    candidates = [target_bin]
+    if appdir is not None:
+        candidates.extend([
+            appdir / "AppRun",
+            appdir / "usr" / "bin" / target_bin.name,
+        ])
+    seen = set()
+    for cand in candidates:
+        key = str(cand)
+        if key in seen or not cand.exists() or cand.is_symlink():
+            continue
+        seen.add(key)
+        resolved = cand.resolve()
+        if resolved.is_relative_to(backend_resolved) and resolved.is_file():
+            os.chmod(resolved, 0o755)
+
+
+def _collect_appdir_lib_paths(appdir, probe_appdir=None):
+    if appdir is None:
+        return []
+    probe = probe_appdir if probe_appdir is not None else appdir
+    return [str(appdir / rel) for rel in _APPDIR_LIB_SUBDIRS if (probe / rel).is_dir()]
+
+
+def _write_exec_wrapper(bin_path, target_bin, appdir=None, *, check_appdir=None):
     _assert_not_symlink(bin_path.parent, "runtime bin directory")
     bin_path.parent.mkdir(parents=True, exist_ok=True)
-    if bin_path.exists() or bin_path.is_symlink():
-        bin_path.unlink()
+    if target_bin.exists() and not target_bin.is_symlink() and target_bin.is_file():
+        os.chmod(target_bin, 0o755)
+    if appdir is not None:
+        apprun = appdir / "AppRun"
+        if apprun.exists() and not apprun.is_symlink() and apprun.is_file():
+            os.chmod(apprun, 0o755)
     lines = ["#!/bin/sh", "set -e"]
     if appdir is not None:
         lines.append(f"export APPDIR={shlex.quote(str(appdir))}")
-        lib_dirs = [
-            str(appdir / "usr" / "lib"),
-            str(appdir / "usr" / "lib" / "x86_64-linux-gnu"),
-            str(appdir / "lib"),
-        ]
-        existing_libs = ":".join(d for d in lib_dirs if Path(d).is_dir())
+        existing_libs = ":".join(_collect_appdir_lib_paths(appdir, check_appdir))
         if existing_libs:
             lines.append(
                 f'export LD_LIBRARY_PATH={shlex.quote(existing_libs)}"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"'
             )
     lines.append(f'exec {shlex.quote(str(target_bin))} "$@"')
+    tmp_path = bin_path.parent / (".wrap-" + uuid4().hex + ".tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW_FLAG
-    fd = os.open(bin_path, flags, 0o755)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(lines) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.chmod(bin_path, 0o755)
+    fd = os.open(tmp_path, flags, 0o755)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write("\n".join(lines) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, bin_path)
+        os.chmod(bin_path, 0o755)
+    finally:
+        try:
+            tmp_path.unlink()
+        except FileNotFoundError:
+            pass
     return bin_path
 
 
@@ -1162,22 +1205,20 @@ def _install_appimage_backend(backend, args, data_dir, timeout_seconds):
                     )
                 target_bin = located
                 source_kind = "appimage_extracted"
-                _link_managed_binary(staging_bin_path, target_bin, staging_dir)
-                used_wrapper = not staging_bin_path.is_symlink()
+                _ensure_appdir_executable(squashfs_root, target_bin, staging_dir)
+                # Always emit a POSIX shell wrapper setting APPDIR and LD_LIBRARY_PATH instead of a fragile
+                # symlink or raw copy that loses $ORIGIN/../lib RPATH when data/ is copied across filesystems.
+                _write_exec_wrapper(staging_bin_path, target_bin, appdir=squashfs_root)
+                used_wrapper = True
+                wrapper_appdir_rel = squashfs_root.relative_to(staging_dir)
                 ok, version, detail = _verify_cli_version(staging_bin_path, env, cwd=staging_dir)
                 if not ok:
-                    # Some AppImages require APPDIR / LD_LIBRARY_PATH when run from squashfs-root.
-                    _write_exec_wrapper(staging_bin_path, target_bin, appdir=squashfs_root)
-                    used_wrapper = True
-                    wrapper_appdir_rel = squashfs_root.relative_to(staging_dir)
-                    ok, version, detail = _verify_cli_version(staging_bin_path, env, cwd=staging_dir)
-                    if not ok:
-                        raise CadError(
-                            500,
-                            "verify_failed",
-                            f"Extracted {meta['name']} binary failed --version check.",
-                            stderr=detail,
-                        )
+                    raise CadError(
+                        500,
+                        "verify_failed",
+                        f"Extracted {meta['name']} binary failed --version check.",
+                        stderr=detail,
+                    )
         else:
             extract_dir = staging_dir / "extracted"
             _assert_not_symlink(extract_dir, "extracted")
@@ -1196,7 +1237,8 @@ def _install_appimage_backend(backend, args, data_dir, timeout_seconds):
         final_target_bin = backend_dir / target_bin.relative_to(staging_dir)
         if used_wrapper:
             final_appdir = (backend_dir / wrapper_appdir_rel) if wrapper_appdir_rel is not None else None
-            _write_exec_wrapper(staging_bin_path, final_target_bin, appdir=final_appdir)
+            probe_appdir = (staging_dir / wrapper_appdir_rel) if wrapper_appdir_rel is not None else None
+            _write_exec_wrapper(staging_bin_path, final_target_bin, appdir=final_appdir, check_appdir=probe_appdir)
 
         version_text = version or tag_name or "installed"
         receipt = {
@@ -1382,7 +1424,155 @@ def _is_expected_cli_name(exec_path, which_names):
     return name in allowed
 
 
-def _detect_cli_engine(backend, data_dir):
+def _read_wrapper_text(bin_path):
+    if not bin_path.exists() or bin_path.is_symlink() or not bin_path.is_file():
+        return None
+    try:
+        if bin_path.stat().st_size > 65536:
+            return None
+        raw = bin_path.read_bytes()
+    except OSError:
+        return None
+    if not raw.startswith(b"#!/bin/sh\n") and not raw.startswith(b"#!/bin/sh\r\n"):
+        return None
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _is_healthy_appdir_wrapper(bin_path, expected_target, expected_appdir):
+    text = _read_wrapper_text(bin_path)
+    if text is None or "\r" in text:
+        return False
+    if f"export APPDIR={shlex.quote(str(expected_appdir))}" not in text:
+        return False
+    if f'exec {shlex.quote(str(expected_target))} "$@"' not in text:
+        return False
+    expected_libs = ":".join(_collect_appdir_lib_paths(expected_appdir))
+    if expected_libs:
+        expected_ld = f'export LD_LIBRARY_PATH={shlex.quote(expected_libs)}"${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}"'
+        if expected_ld not in text:
+            return False
+    if os.name != "nt":
+        if not os.access(bin_path, os.X_OK) or not os.access(expected_target, os.X_OK):
+            return False
+        apprun = expected_appdir / "AppRun"
+        if apprun.exists() and not apprun.is_symlink() and apprun.is_file() and not os.access(apprun, os.X_OK):
+            return False
+    return True
+
+
+def _extract_wrapper_exec_target(wrapper_text):
+    for line in reversed(wrapper_text.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("exec "):
+            try:
+                tokens = shlex.split(stripped)
+            except ValueError:
+                return None
+            if len(tokens) >= 2 and tokens[0] == "exec":
+                return tokens[1]
+    return None
+
+
+def _probe_env(data_dir, *, allow_repair):
+    if allow_repair:
+        env, _, _ = isolated_env(data_dir)
+        return env
+    allowed_keys = set(ALLOWED_ENV_KEYS)
+    if os.name == "nt":
+        allowed_keys.update(WINDOWS_ALLOWED_ENV_KEYS)
+    env = {k: v for k, v in os.environ.items() if k in allowed_keys}
+    if "PATH" not in env:
+        env["PATH"] = os.defpath
+    return env
+
+
+def _probe_cli_executable(bin_path, env, cwd, *, require_zero):
+    try:
+        proc = subprocess.run(
+            [str(bin_path), "--version"],
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False, None
+    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+    if proc.returncode == 0:
+        first_line = next((line.strip() for line in combined.splitlines() if line.strip()), None)
+        return True, (first_line[:160] if first_line else None)
+    if require_zero or proc.returncode in (126, 127):
+        return False, None
+    return True, None
+
+
+def _verify_and_repair_managed_cli(backend_dir, bin_path, meta, data_dir, *, allow_repair=True):
+    """Verify real executability of a managed CLI binary, auto-repairing extracted AppImages when allowed."""
+    if bin_path.parent.is_symlink():
+        return False, None
+    squashfs_root = backend_dir / "squashfs-root"
+    if squashfs_root.exists() and not squashfs_root.is_symlink() and squashfs_root.is_dir():
+        located = _locate_extracted_binary(squashfs_root, meta["which_names"], backend_dir)
+        if located is None:
+            return False, None
+        if not _is_healthy_appdir_wrapper(bin_path, located, squashfs_root):
+            if not allow_repair:
+                return False, None
+            try:
+                _ensure_appdir_executable(squashfs_root, located, backend_dir)
+                _write_exec_wrapper(bin_path, located, appdir=squashfs_root)
+            except (OSError, CadError):
+                return False, None
+        if not _managed_executable_safe(bin_path, backend_dir):
+            return False, None
+        if os.name != "nt":
+            if not os.access(bin_path, os.X_OK) or not os.access(located, os.X_OK):
+                return False, None
+            env = _probe_env(data_dir, allow_repair=allow_repair)
+            ok, version = _probe_cli_executable(bin_path, env, backend_dir, require_zero=True)
+            return (True, version) if ok else (False, None)
+        return True, None
+
+    if not bin_path.exists() or not _managed_executable_safe(bin_path, backend_dir):
+        return False, None
+    wrapper_text = _read_wrapper_text(bin_path)
+    if wrapper_text is not None:
+        if "\r" in wrapper_text:
+            return False, None
+        exec_target = _extract_wrapper_exec_target(wrapper_text)
+        if exec_target:
+            target_path = Path(exec_target)
+            if not _managed_executable_safe(target_path, backend_dir):
+                return False, None
+            if os.name != "nt" and not os.access(target_path, os.X_OK):
+                if allow_repair and not target_path.is_symlink():
+                    try:
+                        os.chmod(target_path, 0o755)
+                    except OSError:
+                        return False, None
+                if not os.access(target_path, os.X_OK):
+                    return False, None
+    if os.name != "nt":
+        if not os.access(bin_path, os.X_OK):
+            if allow_repair and not bin_path.is_symlink():
+                try:
+                    os.chmod(bin_path, 0o755)
+                except OSError:
+                    return False, None
+            if not os.access(bin_path, os.X_OK):
+                return False, None
+        env = _probe_env(data_dir, allow_repair=allow_repair)
+        ok, version = _probe_cli_executable(bin_path, env, backend_dir, require_zero=(wrapper_text is None))
+        return (True, version) if ok else (False, None)
+    return True, None
+
+
+def _detect_cli_engine(backend, data_dir, *, allow_repair=True):
     meta = BACKEND_CATALOG[backend]
     _, _, backend_dir = runtime_paths(data_dir, backend)
     receipt, receipt_path = _read_receipt(backend_dir)
@@ -1402,22 +1592,31 @@ def _detect_cli_engine(backend, data_dir):
         "receipt_path": None,
     }
     valid_receipt = _is_valid_receipt(receipt, backend)
+    squashfs_root = backend_dir / "squashfs-root"
+    has_managed_candidate = (
+        bin_path.exists()
+        or bin_path.is_symlink()
+        or (squashfs_root.exists() and not squashfs_root.is_symlink() and squashfs_root.is_dir())
+    )
     if (
         valid_receipt
         and receipt.get("source") != "system_path"
-        and bin_path.exists()
+        and has_managed_candidate
         and not bin_path.parent.is_symlink()
-        and _managed_executable_safe(bin_path, backend_dir)
     ):
-        base_info.update({
-            "ready": True,
-            "installed": True,
-            "source": receipt.get("source", "managed_runtime"),
-            "path": str(bin_path),
-            "version": receipt.get("version"),
-            "receipt_path": str(receipt_path) if receipt_path else None,
-        })
-        return base_info
+        ok, probed_version = _verify_and_repair_managed_cli(
+            backend_dir, bin_path, meta, data_dir, allow_repair=allow_repair
+        )
+        if ok:
+            base_info.update({
+                "ready": True,
+                "installed": True,
+                "source": receipt.get("source", "managed_runtime"),
+                "path": str(bin_path),
+                "version": probed_version or receipt.get("version"),
+                "receipt_path": str(receipt_path) if receipt_path else None,
+            })
+            return base_info
     if valid_receipt and receipt.get("source") == "system_path":
         exec_path = receipt.get("executable")
         if (
@@ -1426,6 +1625,7 @@ def _detect_cli_engine(backend, data_dir):
             and _is_expected_cli_name(exec_path, meta["which_names"])
             and Path(exec_path).is_file()
             and not _is_c_drive_path(Path(exec_path).resolve())
+            and (os.name == "nt" or os.access(exec_path, os.X_OK))
         ):
             base_info.update({
                 "ready": True,
@@ -1449,16 +1649,16 @@ def _detect_cli_engine(backend, data_dir):
     return base_info
 
 
-def detect_all_engines(data_dir):
+def detect_all_engines(data_dir, *, allow_repair=True):
     return {
         "cadquery": _detect_cadquery(data_dir),
-        "openscad": _detect_cli_engine("openscad", data_dir),
-        "freecad": _detect_cli_engine("freecad", data_dir),
+        "openscad": _detect_cli_engine("openscad", data_dir, allow_repair=allow_repair),
+        "freecad": _detect_cli_engine("freecad", data_dir, allow_repair=allow_repair),
     }
 
 
 def resolve_openscad_binary(data_dir):
-    info = _detect_cli_engine("openscad", data_dir)
+    info = _detect_cli_engine("openscad", data_dir, allow_repair=True)
     if not info["ready"] or not info["path"]:
         meta = BACKEND_CATALOG["openscad"]
         raise CadError(

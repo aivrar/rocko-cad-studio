@@ -646,7 +646,7 @@ export function normalizePrintabilityPayload(res, localMetrics, params, template
 
 export function normalizeRuntimePayload(res, prevInfo = null) {
   const src = isPlainObject(res) ? res : {};
-  const version = String(src.version || src.app_version || prevInfo?.version || '0.3.4');
+  const version = String(src.version || src.app_version || prevInfo?.version || '0.3.5');
   const units = String(src.units || prevInfo?.units || 'mm');
 
   let dbLabel = prevInfo?.dbLabel || 'cad_studio.sqlite3 (ok)';
