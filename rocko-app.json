@@ -2,7 +2,7 @@
   "schema_version": 1,
   "app_id": "rocko-cad-studio",
   "name": "Rocko CAD Studio",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "Parametric mechanical CAD and 3D printing workbench with 1-click OpenSCAD, CadQuery, and FreeCAD engines.",
   "tier": 2,
   "isolate_from_shared": true,

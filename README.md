@@ -2,7 +2,7 @@
 
 ![Rocko CAD Studio Hero Banner](docs/assets/hero.png)
 
-> [**App Wiki**](https://github.com/aivrar/rocko-cad-studio/wiki) · [**Releases (`v0.3.5`)**](https://github.com/aivrar/rocko-cad-studio/releases) · [**Agent Rocko Hub**](https://github.com/aivrar/AgentRocko) · [**All 22 Rocko Apps**](https://agentrocko.com/projects/#rocko-apps)
+> [**App Wiki**](https://github.com/aivrar/rocko-cad-studio/wiki) · [**Releases (`v0.3.6`)**](https://github.com/aivrar/rocko-cad-studio/releases) · [**Agent Rocko Hub**](https://github.com/aivrar/AgentRocko) · [**All 22 Rocko Apps**](https://agentrocko.com/projects/#rocko-apps)
 
 [![CI](https://github.com/aivrar/rocko-cad-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/aivrar/rocko-cad-studio/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -18,7 +18,7 @@
 - **1-click opt-in CAD engine installer (`backend_install`, `backend_remove`)** for **OpenSCAD** (`GPL-2.0-or-later`), **CadQuery** (`Apache-2.0`), and **FreeCAD** (`LGPL-2.1`) with explicit `accept_license=True` confirmation, WSL `--appimage-extract` support when FUSE is unavailable, atomic `install.json` receipts, and isolated `data/runtime/.tmp` caches (zero C: drive writes).
 - **Live OpenSCAD rendering (`openscad_render`) & offline planning (`openscad_plan`)** executing `openscad -o <output> <input.scad>` for `.stl`, `.3mf`, and `.png` artifacts.
 - **Mesh export with SHA-256 receipts (`export_mesh`)** for binary/ASCII `.stl`, `.obj`, and optional STEP handoff plans.
-- **Isolated local SQLite state** (`cad_studio.sqlite3`) and strict path containment (rejects `C:`, `/mnt/c`, path traversal, symlinks, and protected directories).
+- **Isolated local SQLite state** (`cad_studio.sqlite3`) with automatic Agent Rocko host live-canvas revision syncing (`app.sqlite3` watermark) and strict path containment (rejects `C:`, `/mnt/c`, path traversal, symlinks, and protected directories).
 
 ## Install in Agent Rocko
 
@@ -28,7 +28,10 @@ Open **Apps → Discover → Search GitHub** in [Agent Rocko](https://github.com
 
 ```sh
 python -W error::ResourceWarning -m unittest discover -s tests -v
+node --test tests/ui.test.mjs
 ```
+
+See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
 
 ## Tool Workflow (16 Tools)
 
@@ -44,7 +47,7 @@ All tools are exposed through `src/main.py` as `invoke(tool, arguments, context=
 8. `script_save` — AST-validate and save CadQuery-style parametric source with `expected_sha256` and `expected_revision`.
 9. `export_mesh` — export `.stl` / `.obj` with SHA-256 receipts into an allowed output directory.
 10. `preflight` — inspect readiness and optional local CAD backends/engines.
-11. `runtime_status` — report version (`0.3.4`), isolated `cad_studio.sqlite3` path, units (`mm`), `backends` flags, and detailed `engines` detection (`data/runtime/<backend>` + `shutil.which`).
+11. `runtime_status` — report version (`0.3.6`), isolated `cad_studio.sqlite3` path, units (`mm`), `backends` flags, and detailed `engines` detection (`data/runtime/<backend>` + `shutil.which`).
 12. `openscad_plan` — write a parametric `.scad` source for a saved part and return an offline argument list for STL or 3MF export.
 13. `openscad_render` — write the validated `.scad` script and run `openscad -o <output> <input.scad>` for real `.stl`, `.3mf`, or `.png` output.
 14. `cadquery_execute` — run the part's AST-validated CadQuery script inside `data/runtime/cadquery/venv` to export real `.stl`, `.obj`, or `.step` files into `data/exports/<part_id>/`.

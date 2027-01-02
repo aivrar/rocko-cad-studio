@@ -18,15 +18,15 @@ SRC_ROOT = Path(__file__).resolve().parent
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-import backends
-import bom
-import exports
-import mesh
-import storage
-from storage import CadError
+import backends  # noqa: E402
+import bom  # noqa: E402
+import exports  # noqa: E402
+import mesh  # noqa: E402
+import storage  # noqa: E402
+from storage import CadError  # noqa: E402
 
 
-VERSION = "0.3.5"
+VERSION = "0.3.6"
 DB_PATH = SRC_ROOT.parent / "data" / storage.DB_NAME
 RESPONSE_LIMIT = 35_800
 SCRIPT_LIMIT = 8_192
@@ -55,6 +55,15 @@ def sha256(script):
 
 def data_root(context):
     return backends.validate_data_dir(part_path(context).parent)
+
+
+def _bump_host_state(context):
+    """Best-effort host watermark bump so Agent Rocko dispatches host.state.changed."""
+    try:
+        fallback_dir = part_path(context).parent
+        storage.bump_host_state(context, fallback_data_dir=fallback_dir)
+    except (sqlite3.Error, OSError, CadError):
+        pass
 
 
 def backend_status(data_dir=None, engines=None):
@@ -774,6 +783,8 @@ def invoke(tool: str, arguments: dict, context: dict | None = None) -> dict:
             raise CadError(403, "read_only", "This tool requires write access.")
         check_arguments(arguments, TOOL_INPUTS[tool])
         result = dict(ok=True, **TOOLS[tool](arguments, context))
+        if tool in WRITE_TOOLS:
+            _bump_host_state(context)
         if encoded_size(result) >= RESPONSE_LIMIT:
             raise CadError(413, "response_too_large", "The response exceeds the JSON size budget.")
         return result

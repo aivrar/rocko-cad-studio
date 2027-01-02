@@ -31,6 +31,10 @@ MAX_EXTRACT_BYTES = 5 * 1024 * 1024 * 1024   # 5 GiB (>= 4 GiB for >1.5 GB extra
 DOWNLOAD_CHUNK_BYTES = 1024 * 1024           # 1 MiB streaming chunks
 OUTPUT_TEXT_LIMIT = 4000
 DEFAULT_INSTALL_TIMEOUT = 900
+STALE_TEMP_MAX_AGE_SECONDS = 86_400
+FADV_THRESHOLD_BYTES = 4 << 20
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 ALLOWED_ENV_KEYS = frozenset({
     "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
@@ -99,13 +103,37 @@ def _now_iso():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _evict_page_cache(fd, size_bytes=None):
+    if size_bytes is not None and size_bytes < FADV_THRESHOLD_BYTES:
+        return
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is not None and dontneed is not None:
+        try:
+            fadvise(fd, 0, 0, dontneed)
+        except (OSError, ValueError):
+            pass
+
+
+def strip_control_chars(text):
+    if not text:
+        return ""
+    cleaned = _ANSI_RE.sub("", str(text))
+    return _CTRL_RE.sub("", cleaned)
+
+
 def truncate_output(text, limit=OUTPUT_TEXT_LIMIT):
     if not text:
         return ""
-    value = str(text)
-    if len(value) <= limit:
+    value = strip_control_chars(text)
+    max_bytes = max(32, int(limit))
+    encoded = value.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
         return value
-    return value[: limit - 15] + "\n...[truncated]"
+    suffix = "\n...[truncated]"
+    budget = max(0, max_bytes - len(suffix.encode("utf-8")))
+    head = encoded[:budget].decode("utf-8", errors="ignore")
+    return head + suffix
 
 
 def _is_c_drive_path(path_value):
@@ -161,16 +189,30 @@ def runtime_paths(data_dir, backend=None):
 
 
 def _pid_alive(pid):
-    if not isinstance(pid, int) or pid <= 0:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     if os.name == "nt":
         try:
             import ctypes
-            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
-            if handle:
-                ctypes.windll.kernel32.CloseHandle(handle)
-                return True
-            return False
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED
+            try:
+                exit_code = wintypes.DWORD(0)
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
+                return bool(ok and exit_code.value == 259)  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
         except Exception:
             return False
     try:
@@ -182,6 +224,54 @@ def _pid_alive(pid):
         return True
     except OSError:
         return False
+
+
+_STALE_TMP_PREFIXES = (".stage-", ".backup-", ".dl-", ".install-", ".wrap-")
+
+
+def prune_stale_runtime_temp(data_dir, max_age_seconds=STALE_TEMP_MAX_AGE_SECONDS):
+    """Best-effort cleanup of stale staging artifacts (>24h) and dead-PID lock files."""
+    removed = 0
+    try:
+        runtime_root, tmp_root, _ = runtime_paths(data_dir)
+    except CadError:
+        return removed
+    cutoff = time.time() - max(0, float(max_age_seconds))
+    if tmp_root.exists() and not tmp_root.is_symlink() and tmp_root.is_dir():
+        try:
+            with os.scandir(tmp_root) as entries:
+                for entry in entries:
+                    if not entry.name.startswith(_STALE_TMP_PREFIXES):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISLNK(st.st_mode) or st.st_mtime >= cutoff:
+                        continue
+                    try:
+                        if stat.S_ISDIR(st.st_mode):
+                            shutil.rmtree(entry.path, ignore_errors=True)
+                        else:
+                            os.unlink(entry.path)
+                        removed += 1
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    locks_dir = runtime_root / ".locks"
+    if locks_dir.exists() and not locks_dir.is_symlink() and locks_dir.is_dir():
+        try:
+            with os.scandir(locks_dir) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".lock"):
+                        continue
+                    lock_file = Path(entry.path)
+                    if _active_backend_lock(lock_file) is None and not lock_file.exists():
+                        removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def _lock_path(data_dir, backend):
@@ -404,7 +494,7 @@ def _fetch_json(url, timeout=30):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Rocko-CAD-Studio/0.3.5",
+            "User-Agent": "Rocko-CAD-Studio/0.3.6",
             "Accept": "application/vnd.github+json",
         },
     )
@@ -422,7 +512,7 @@ def _fetch_json(url, timeout=30):
 
 def _fetch_text(url, timeout=30, max_bytes=262144):
     _validate_download_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "Rocko-CAD-Studio/0.3.5"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Rocko-CAD-Studio/0.3.6"})
     opener = _http_opener()
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -501,7 +591,7 @@ def _download_file(url, dest_path, tmp_root, timeout=DEFAULT_INSTALL_TIMEOUT, ma
     tmp_file = tmp_root / (".dl-" + uuid4().hex + ".part")
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Rocko-CAD-Studio/0.3.5"},
+        headers={"User-Agent": "Rocko-CAD-Studio/0.3.6"},
     )
     opener = _http_opener()
     digest = hashlib.sha256()
@@ -533,13 +623,7 @@ def _download_file(url, dest_path, tmp_root, timeout=DEFAULT_INSTALL_TIMEOUT, ma
                     handle.write(chunk)
                 handle.flush()
                 os.fsync(handle.fileno())
-                fadvise = getattr(os, "posix_fadvise", None)
-                dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-                if fadvise is not None and dontneed is not None and total >= (4 << 20):
-                    try:
-                        fadvise(handle.fileno(), 0, 0, dontneed)
-                    except (OSError, ValueError):
-                        pass
+                _evict_page_cache(handle.fileno(), total)
         if total == 0:
             raise CadError(502, "download_failed", "Downloaded release asset was empty.")
         dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -728,6 +812,7 @@ def _safe_extract_archive(archive_path, extract_dir, max_bytes=MAX_EXTRACT_BYTES
                 else:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     _assert_not_symlink(dest, member_name)
+                    written_bytes = 0
                     with zf.open(info, "r") as src, open(dest, "wb") as dst:
                         while True:
                             chunk = src.read(DOWNLOAD_CHUNK_BYTES)
@@ -737,6 +822,11 @@ def _safe_extract_archive(archive_path, extract_dir, max_bytes=MAX_EXTRACT_BYTES
                             if actual_total > max_bytes:
                                 raise CadError(413, "extract_too_large", "Archive exceeds maximum extraction size.")
                             dst.write(chunk)
+                            written_bytes += len(chunk)
+                        if written_bytes >= FADV_THRESHOLD_BYTES:
+                            dst.flush()
+                            os.fsync(dst.fileno())
+                        _evict_page_cache(dst.fileno(), written_bytes)
     else:
         with tarfile.open(archive_path, "r:*") as tf:
             for member in tf.getmembers():
@@ -1315,6 +1405,7 @@ def backend_install(args, data_dir):
             license_url=meta["license_url"],
         )
     timeout_seconds = int(args.get("timeout_seconds", DEFAULT_INSTALL_TIMEOUT))
+    prune_stale_runtime_temp(data_dir)
     with backend_busy_lock(data_dir, backend, "install"):
         if backend == "cadquery":
             return _install_cadquery(args, data_dir, timeout_seconds)
@@ -1327,6 +1418,7 @@ def backend_remove(args, data_dir):
         raise CadError(400, "unknown_backend", f"Unsupported CAD backend: {backend}")
     meta = BACKEND_CATALOG[backend]
     _, _, backend_dir = runtime_paths(data_dir, backend)
+    prune_stale_runtime_temp(data_dir)
     removed = False
     with backend_busy_lock(data_dir, backend, "remove"):
         if backend_dir.exists():

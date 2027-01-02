@@ -137,7 +137,9 @@ def features(template, p):
 def starter_script(template, params):
     if template == "planetary_flange":
         d = _planetary_flange_dims(params)
-        r = lambda v: round(float(v), 3)
+
+        def r(v):
+            return round(float(v), 3)
         return "\n".join([
             "import cadquery as cq",
             "import math",

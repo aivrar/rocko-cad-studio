@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import stat
 import subprocess
 import tempfile
@@ -221,7 +220,7 @@ class Wave10OpenSCADAndCSPTests(unittest.TestCase):
         self.assertNotIn("<style", html.lower())
         self.assertNotRegex(html, r"\bstyle\s*=")
         self.assertNotRegex(html, r"\bon[a-z]+\s*=")
-        self.assertIn("v0.3.5", html)
+        self.assertIn("v0.3.6", html)
 
 
 if __name__ == "__main__":

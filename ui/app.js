@@ -646,7 +646,7 @@ export function normalizePrintabilityPayload(res, localMetrics, params, template
 
 export function normalizeRuntimePayload(res, prevInfo = null) {
   const src = isPlainObject(res) ? res : {};
-  const version = String(src.version || src.app_version || prevInfo?.version || '0.3.5');
+  const version = String(src.version || src.app_version || prevInfo?.version || '0.3.6');
   const units = String(src.units || prevInfo?.units || 'mm');
 
   let dbLabel = prevInfo?.dbLabel || 'cad_studio.sqlite3 (ok)';
@@ -910,6 +910,12 @@ export function createCadStudioApp(doc = document, win = window) {
     runtimeInfo: normalizeRuntimePayload({}),
     engineBusy: null,
     activity: [],
+    lastHostStateRevision: null,
+    pendingStateRefresh: false,
+    pendingStatePartId: null,
+    activeParamDrag: false,
+    stateRefreshTimer: null,
+    stateRefreshInFlight: false,
   };
 
   function isStandalonePreview() {
@@ -1133,6 +1139,21 @@ export function createCadStudioApp(doc = document, win = window) {
         rebuildViewportGeometry(false);
       };
 
+      rangeInput.addEventListener('pointerdown', () => {
+        state.activeParamDrag = true;
+      });
+      rangeInput.addEventListener('pointerup', () => {
+        state.activeParamDrag = false;
+        maybeFlushDeferredStateSync();
+      });
+      rangeInput.addEventListener('pointercancel', () => {
+        state.activeParamDrag = false;
+        maybeFlushDeferredStateSync();
+      });
+      rangeInput.addEventListener('change', () => {
+        state.activeParamDrag = false;
+        maybeFlushDeferredStateSync();
+      });
       rangeInput.addEventListener('input', () => {
         numInput.value = rangeInput.value;
         applyLocalValue(rangeInput.value);
@@ -1884,16 +1905,23 @@ export function createCadStudioApp(doc = document, win = window) {
     }
   }
 
-  async function loadPart(partId) {
+  async function loadPart(partId, options = {}) {
     const targetId = partId || state.partId;
     if (!targetId) {
       rebuildViewportGeometry(true);
       return;
     }
+    const autoFit = options.autoFit !== undefined ? Boolean(options.autoFit) : true;
     try {
       const res = await bridge.invoke('part_get', { part_id: targetId });
       const norm = normalizePartPayload(res, state.template);
-      applyNormalizedPart(norm, true);
+      if (options.preserveIfDirty && shouldDeferLiveSync()) {
+        state.pendingStateRefresh = true;
+        state.pendingStatePartId = targetId;
+        showGlobalBanner('Remote update available — finish or save your active edit, then click Reload.', 'info');
+        return;
+      }
+      applyNormalizedPart(norm, autoFit);
       pushActivity('part_get', `Loaded "${norm.name}" (${norm.partId}) rev #${norm.revision}`);
     } catch (err) {
       pushActivity('part_get', `Error (${err.status || err.code}): ${err.message}`);
@@ -2438,6 +2466,94 @@ export function createCadStudioApp(doc = document, win = window) {
    * Bridge Connection & DOM Event Wiring
    * ======================================================================= */
 
+  function hasUnsavedParams() {
+    if (!state.paramsCustomizedForCreate) return false;
+    const keys = new Set([...Object.keys(state.savedParams), ...Object.keys(state.workingParams)]);
+    for (const k of keys) {
+      if (state.savedParams[k] !== state.workingParams[k]) return true;
+    }
+    return false;
+  }
+
+  function isScriptDirty() {
+    return Boolean(dom.cadqueryEditor && dom.cadqueryEditor.value !== state.savedScript);
+  }
+
+  function shouldDeferLiveSync() {
+    if (viewport && viewport._drag) return true;
+    if (state.activeParamDrag) return true;
+    if (doc && doc.activeElement && doc.activeElement === dom.cadqueryEditor) return true;
+    if (doc && doc.activeElement && dom.paramSlidersList && typeof dom.paramSlidersList.contains === 'function' && dom.paramSlidersList.contains(doc.activeElement)) {
+      return true;
+    }
+    if (isScriptDirty()) return true;
+    if (hasUnsavedParams()) return true;
+    return false;
+  }
+
+  function clearPendingStateSync() {
+    if (state.stateRefreshTimer !== null) {
+      clearTimeout(state.stateRefreshTimer);
+      state.stateRefreshTimer = null;
+    }
+    state.pendingStateRefresh = false;
+    state.pendingStatePartId = null;
+  }
+
+  async function executeHostStateRefresh() {
+    if (state.stateRefreshInFlight) return;
+    const targetPartId = state.pendingStatePartId || state.partId;
+    if (shouldDeferLiveSync()) {
+      state.pendingStateRefresh = true;
+      if (isScriptDirty() || hasUnsavedParams()) {
+        showGlobalBanner('Remote update pending — local edits preserved until saved or reloaded.', 'info');
+      }
+      return;
+    }
+    state.pendingStateRefresh = false;
+    state.pendingStatePartId = null;
+    state.stateRefreshInFlight = true;
+    try {
+      await refreshPartList(false);
+      if (targetPartId) {
+        const switchingPart = targetPartId !== state.partId;
+        await loadPart(targetPartId, { autoFit: switchingPart, preserveIfDirty: true });
+      }
+    } finally {
+      state.stateRefreshInFlight = false;
+      if (state.pendingStateRefresh) {
+        maybeFlushDeferredStateSync();
+      }
+    }
+  }
+
+  function scheduleHostStateRefresh(msg) {
+    const rawRev = msg?.payload?.state_revision ?? msg?.state_revision;
+    if (typeof rawRev === 'number' && Number.isFinite(rawRev)) {
+      if (state.lastHostStateRevision !== null && rawRev <= state.lastHostStateRevision) {
+        return;
+      }
+      state.lastHostStateRevision = rawRev;
+    }
+    const incomingPartId = msg?.payload?.part_id || msg?.part_id || state.partId;
+    state.pendingStatePartId = incomingPartId || null;
+    state.pendingStateRefresh = true;
+    if (state.stateRefreshTimer !== null) {
+      clearTimeout(state.stateRefreshTimer);
+    }
+    state.stateRefreshTimer = setTimeout(() => {
+      state.stateRefreshTimer = null;
+      executeHostStateRefresh();
+    }, 120);
+  }
+
+  function maybeFlushDeferredStateSync() {
+    if (!state.pendingStateRefresh || state.stateRefreshInFlight) return;
+    if (!shouldDeferLiveSync()) {
+      executeHostStateRefresh();
+    }
+  }
+
   const bridge = connect(
     APP_ID,
     {
@@ -2448,12 +2564,8 @@ export function createCadStudioApp(doc = document, win = window) {
         bootstrapFromHost();
       },
       onState: (msg) => {
-        const incomingPartId = msg?.payload?.part_id || msg?.part_id || state.partId;
         pushActivity('host.state.changed', 'Co-drive update notification received');
-        refreshPartList(false);
-        if (incomingPartId) {
-          loadPart(incomingPartId);
-        }
+        scheduleHostStateRefresh(msg);
       },
       onTheme: () => {
         viewport.requestRender();
@@ -2467,10 +2579,14 @@ export function createCadStudioApp(doc = document, win = window) {
 
   function bindUiControls() {
     dom.btnPartList?.addEventListener('click', () => refreshPartList(false));
-    dom.btnPartReload?.addEventListener('click', () => loadPart(state.partId));
+    dom.btnPartReload?.addEventListener('click', () => {
+      clearPendingStateSync();
+      loadPart(state.partId);
+    });
     dom.partSelect?.addEventListener('change', () => {
       const chosen = dom.partSelect.value;
       if (chosen) {
+        clearPendingStateSync();
         loadPart(chosen);
       }
     });
@@ -2666,6 +2782,15 @@ export function createCadStudioApp(doc = document, win = window) {
       state.activity = [];
       replaceChildrenSafe(dom.activityLogList, []);
     });
+
+    win?.addEventListener?.('pointerup', () => {
+      state.activeParamDrag = false;
+      maybeFlushDeferredStateSync();
+    });
+    win?.addEventListener?.('pointercancel', () => {
+      state.activeParamDrag = false;
+      maybeFlushDeferredStateSync();
+    });
   }
 
   // Initial synchronous render so viewport and panels are immediately interactive
@@ -2703,6 +2828,9 @@ export function createCadStudioApp(doc = document, win = window) {
     removeCadEngine,
     renderWithOpenSCAD,
     executeWithCadQuery,
+    scheduleHostStateRefresh,
+    maybeFlushDeferredStateSync,
+    shouldDeferLiveSync,
   };
 }
 

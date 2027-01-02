@@ -1,6 +1,6 @@
-# Skill: co-drive Rocko CAD Studio (`v0.3.4`)
+# Skill: co-drive Rocko CAD Studio (`v0.3.6`)
 
-Use this guide when coordinating a person and agents through the Rocko CAD Studio (`v0.3.4`) tool interface. Treat the project as shared state: read before changing it, pass concurrency tokens back exactly, and summarize each completed operation.
+Use this guide when coordinating a person and agents through the Rocko CAD Studio (`v0.3.6`) tool interface. Treat the project as shared state: read before changing it, pass concurrency tokens back exactly, and summarize each completed operation.
 
 ## Complete Tool Side-Effect Matrix (16 Tools)
 
@@ -18,7 +18,7 @@ Every tool is exposed via `src/main.py:invoke(tool, arguments, context)`. Always
 | `bom_estimate` | `data.read` | Yes | None (pure-Python stdlib BOM estimator: bounding/solid volume in cm³, weight & cost across 7 material presets, print times across 4 layer heights, and `M2`..`M8` metric fastener & press/slip/loose tolerance table). | Accepts `part_id`, `assembly_part_ids`, `template`, custom `bounding_box_mm`/`solid_volume_cm3`, or `{}` reference defaults. |
 | `export_mesh` | `data.read`, `data.write`, `workspace.write` | No | Atomically writes binary/ASCII `.stl`, `.obj`, or CadQuery `.step` file under allowed export root and returns SHA-256 receipt. | Optional `expected_revision` check (`409` on conflict); STEP requires CadQuery. |
 | `preflight` | `data.read` | Yes | None (probes optional local engines and optionally validates a saved part's watertight mesh). | Safe at any time. |
-| `runtime_status` | `data.read` | Yes | None (reports version `0.3.4`, units `mm`, SQLite `quick_check`, and detected CAD engines; never creates DB). | Safe at any time. |
+| `runtime_status` | `data.read` | Yes | None (reports version `0.3.6`, units `mm`, SQLite `quick_check`, and detected CAD engines; never creates DB). | Safe at any time. |
 | `openscad_plan` | `data.read`, `data.write`, `workspace.write` | No | Writes parametric `.scad` script and returns offline `openscad -o ...` argument list without launching OpenSCAD. | Optional `expected_revision` check; rejects symlinks and off-root targets. |
 | `openscad_render` | `data.read`, `data.write`, `workspace.write` | No | Writes `.scad` script, executes installed `openscad` CLI in isolated temp dir, atomically publishes `.stl`/`.3mf`/`.png` export. | Requires installed `openscad` engine (`503` if absent) and acquires per-backend busy lock. |
 | `cadquery_execute` | `data.read`, `data.write`, `workspace.write` | No | Re-validates script AST, executes in isolated `-I` CadQuery venv with temp cwd, atomically publishes `.stl`/`.obj`/`.step` export. | Requires installed `cadquery` engine (`503` if absent) and acquires per-backend busy lock. |
@@ -66,4 +66,4 @@ Calling `backend_install` without `accept_license: true` returns a structured `l
 
 ## Collaboration notes
 
-Assign one owner per part edit at a time. Agents can independently review dimensions, script safety, mesh summaries, BOM estimates, and export receipts, but should not claim a write succeeded without its `ok: true` result. Record units as millimeters, avoid overwriting another collaborator's work, and hand off the exact part ID and current revision.
+Every write/export/backend tool also bumps `app_state.state_revision` in the host-polled `data/app.sqlite3` database so connected Canvas views refresh automatically without manual reload. Assign one owner per part edit at a time. Agents can independently review dimensions, script safety, mesh summaries, BOM estimates, and export receipts, but should not claim a write succeeded without its `ok: true` result. Record units as millimeters, avoid overwriting another collaborator's work, and hand off the exact part ID and current revision.

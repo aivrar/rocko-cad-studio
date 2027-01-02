@@ -27,6 +27,21 @@ O_NOFOLLOW_FLAG = getattr(os, "O_NOFOLLOW", 0)
 MAX_SUBPROCESS_CAPTURE_BYTES = 65_536
 PIPE_READ_CHUNK_BYTES = 16_384
 MAX_MESH_JSON_BYTES = 64 * 1024 * 1024
+FADV_THRESHOLD_BYTES = 4 << 20
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _evict_page_cache(fd, size_bytes=None):
+    if size_bytes is not None and size_bytes < FADV_THRESHOLD_BYTES:
+        return
+    fadvise = getattr(os, "posix_fadvise", None)
+    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if fadvise is not None and dontneed is not None:
+        try:
+            fadvise(fd, 0, 0, dontneed)
+        except (OSError, ValueError):
+            pass
 
 
 def _ensure_safe_tmp_root(tmp_root):
@@ -220,6 +235,7 @@ def write_export(path, root, data, *, create_root=False):
                     handle.write(data)
                     handle.flush()
                     os.fsync(handle.fileno())
+                    _evict_page_cache(handle.fileno(), len(data))
                 os.replace(temporary, target)
             finally:
                 try:
@@ -242,6 +258,7 @@ def write_export(path, root, data, *, create_root=False):
                     handle.write(data)
                     handle.flush()
                     os.fsync(handle.fileno())
+                    _evict_page_cache(handle.fileno(), len(data))
                 os.replace(temporary, path.name, src_dir_fd=directory, dst_dir_fd=directory)
             finally:
                 try:
@@ -310,10 +327,14 @@ def build_openscad_script(part):
 def _truncate_text(text, limit=4000):
     if not text:
         return ""
-    value = str(text)
-    if len(value) <= limit:
+    value = _CTRL_RE.sub("", _ANSI_RE.sub("", str(text)))
+    max_bytes = max(32, int(limit))
+    encoded = value.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
         return value
-    return value[: limit - 15] + "\n...[truncated]"
+    suffix = "\n...[truncated]"
+    budget = max(0, max_bytes - len(suffix.encode("utf-8")))
+    return encoded[:budget].decode("utf-8", errors="ignore") + suffix
 
 
 def _validate_output_target(output):
@@ -521,13 +542,7 @@ def _sha256_file(path):
                 break
             size += len(chunk)
             digest.update(chunk)
-        fadvise = getattr(os, "posix_fadvise", None)
-        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-        if fadvise is not None and dontneed is not None and size >= (4 << 20):
-            try:
-                fadvise(handle.fileno(), 0, 0, dontneed)
-            except (OSError, ValueError):
-                pass
+        _evict_page_cache(handle.fileno(), size)
     return size, digest.hexdigest()
 
 

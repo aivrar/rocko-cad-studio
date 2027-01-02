@@ -1,6 +1,5 @@
 """Wave 4 security and reliability regression tests for Rocko CAD Studio."""
 
-import hashlib
 import json
 import os
 from pathlib import Path

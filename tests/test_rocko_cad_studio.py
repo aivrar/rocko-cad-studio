@@ -22,9 +22,9 @@ sys.path.insert(0, str(SRC))
 spec = importlib.util.spec_from_file_location("rocko_cad_studio_main", SRC / "main.py")
 cad = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cad)
-import backends as cad_backends
-import exports as cad_exports
-import storage as cad_storage
+import backends as cad_backends  # noqa: E402
+import exports as cad_exports  # noqa: E402
+import storage as cad_storage  # noqa: E402
 
 
 def _can_create_symlink(base_dir):
@@ -76,8 +76,8 @@ class CadStudioTests(unittest.TestCase):
         names = {tool["name"] for tool in manifest["tools"]}
         self.assertEqual(names, set(cad.TOOLS))
         self.assertEqual(len(names), 16)
-        self.assertEqual(manifest["version"], "0.3.5")
-        self.assertEqual(cad.VERSION, "0.3.5")
+        self.assertEqual(manifest["version"], "0.3.6")
+        self.assertEqual(cad.VERSION, "0.3.6")
         tools_by_name = {tool["name"]: tool for tool in manifest["tools"]}
         self.assertIn("data.write", tools_by_name["export_mesh"]["permissions"])
         self.assertIn("data.write", tools_by_name["openscad_plan"]["permissions"])
@@ -278,9 +278,10 @@ class CadStudioTests(unittest.TestCase):
         self.assertEqual(status["units"], "mm")
         self.assertTrue(self.call_tool("preflight")["ok"])
         self.assertFalse((Path(self.temp.name) / "cad_studio.sqlite3").exists())
-        part = self.create()
-        self.assertTrue((Path(self.temp.name) / "cad_studio.sqlite3").exists())
         self.assertFalse((Path(self.temp.name) / "app.sqlite3").exists())
+        self.create()
+        self.assertTrue((Path(self.temp.name) / "cad_studio.sqlite3").exists())
+        self.assertTrue((Path(self.temp.name) / "app.sqlite3").exists())
 
     def test_openscad_detection(self):
         fake_bin = str(Path(self.temp.name) / "bin" / ("openscad.exe" if os.name == "nt" else "openscad"))
