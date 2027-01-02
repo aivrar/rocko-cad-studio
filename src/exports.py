@@ -521,6 +521,13 @@ def _sha256_file(path):
                 break
             size += len(chunk)
             digest.update(chunk)
+        fadvise = getattr(os, "posix_fadvise", None)
+        dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        if fadvise is not None and dontneed is not None and size >= (4 << 20):
+            try:
+                fadvise(handle.fileno(), 0, 0, dontneed)
+            except (OSError, ValueError):
+                pass
     return size, digest.hexdigest()
 
 

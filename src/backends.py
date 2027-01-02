@@ -533,6 +533,13 @@ def _download_file(url, dest_path, tmp_root, timeout=DEFAULT_INSTALL_TIMEOUT, ma
                     handle.write(chunk)
                 handle.flush()
                 os.fsync(handle.fileno())
+                fadvise = getattr(os, "posix_fadvise", None)
+                dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+                if fadvise is not None and dontneed is not None and total >= (4 << 20):
+                    try:
+                        fadvise(handle.fileno(), 0, 0, dontneed)
+                    except (OSError, ValueError):
+                        pass
         if total == 0:
             raise CadError(502, "download_failed", "Downloaded release asset was empty.")
         dest_path.parent.mkdir(parents=True, exist_ok=True)
