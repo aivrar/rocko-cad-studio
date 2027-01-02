@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -32,9 +33,19 @@ def _write_valid_cadquery_receipt(runtime_dir, packages=None):
 class Wave4CadSecurityTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="rocko_cad_w4_")
-        self.addCleanup(self.temp.cleanup)
+        self.addCleanup(self._cleanup_temp)
         self.root = Path(self.temp.name)
         self.context = {"data_dir": self.temp.name, "workspace_root": self.temp.name}
+
+    def _cleanup_temp(self):
+        for attempt in range(6):
+            try:
+                self.temp.cleanup()
+                return
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.08 * (attempt + 1))
 
     def call_tool(self, tool, arguments=None, context=None):
         return cad.invoke(

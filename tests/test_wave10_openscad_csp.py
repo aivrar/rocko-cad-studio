@@ -220,7 +220,7 @@ class Wave10OpenSCADAndCSPTests(unittest.TestCase):
         self.assertNotIn("<style", html.lower())
         self.assertNotRegex(html, r"\bstyle\s*=")
         self.assertNotRegex(html, r"\bon[a-z]+\s*=")
-        self.assertIn("v0.3.6", html)
+        self.assertIn("v0.5.0", html)
 
 
 if __name__ == "__main__":

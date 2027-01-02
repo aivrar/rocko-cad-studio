@@ -18,7 +18,12 @@ import threading
 import time
 from uuid import uuid4
 
-from mesh import Mesh, cadquery_shape, face_normal, parameters
+import csv
+import io
+import zipfile
+
+from mesh import Mesh, _planetary_flange_dims, cadquery_shape, face_normal, parameters
+from rocko_core import durable_io, safe_fs
 from storage import CadError, absolute_path, clean_path, paths_equal
 
 
@@ -27,7 +32,7 @@ O_NOFOLLOW_FLAG = getattr(os, "O_NOFOLLOW", 0)
 MAX_SUBPROCESS_CAPTURE_BYTES = 65_536
 PIPE_READ_CHUNK_BYTES = 16_384
 MAX_MESH_JSON_BYTES = 64 * 1024 * 1024
-FADV_THRESHOLD_BYTES = 4 << 20
+FADV_THRESHOLD_BYTES = durable_io.LARGE_FILE_THRESHOLD_BYTES
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
@@ -35,13 +40,7 @@ _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 def _evict_page_cache(fd, size_bytes=None):
     if size_bytes is not None and size_bytes < FADV_THRESHOLD_BYTES:
         return
-    fadvise = getattr(os, "posix_fadvise", None)
-    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-    if fadvise is not None and dontneed is not None:
-        try:
-            fadvise(fd, 0, 0, dontneed)
-        except (OSError, ValueError):
-            pass
+    durable_io.evict_page_cache(fd, min_bytes=FADV_THRESHOLD_BYTES)
 
 
 def _ensure_safe_tmp_root(tmp_root):
@@ -145,6 +144,94 @@ def encode_stl_ascii(mesh):
     return ("\n".join(lines) + "\n").encode("ascii")
 
 
+def encode_3mf(mesh, part_name="part"):
+    """Encode a valid 3MF (3D Manufacturing Format) OPC ZIP package in millimeters."""
+    safe_name = re.sub(r"[^A-Za-z0-9 _.-]", "_", str(part_name or "part"))[:80]
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
+        '  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
+        '  <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>\n'
+        '</Types>\n'
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+        '  <Relationship Target="/3D/3dmodel.model" Id="rel0" '
+        'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>\n'
+        '</Relationships>\n'
+    )
+    vert_lines = [
+        f'          <vertex x="{v[0]:.6f}" y="{v[1]:.6f}" z="{v[2]:.6f}"/>'
+        for v in mesh.vertices
+    ]
+    tri_lines = [
+        f'          <triangle v1="{f[0]}" v2="{f[1]}" v3="{f[2]}"/>'
+        for f in mesh.faces
+    ]
+    model_xml = "\n".join([
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">',
+        f'  <metadata name="Title">{safe_name}</metadata>',
+        '  <metadata name="Application">Rocko CAD Studio 0.5.0</metadata>',
+        '  <resources>',
+        '    <object id="1" type="model">',
+        '      <mesh>',
+        '        <vertices>',
+        *vert_lines,
+        '        </vertices>',
+        '        <triangles>',
+        *tri_lines,
+        '        </triangles>',
+        '      </mesh>',
+        '    </object>',
+        '  </resources>',
+        '  <build>',
+        '    <item objectid="1"/>',
+        '  </build>',
+        '</model>',
+        "",
+    ])
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types.encode("utf-8"))
+        zf.writestr("_rels/.rels", rels.encode("utf-8"))
+        zf.writestr("3D/3dmodel.model", model_xml.encode("utf-8"))
+    return buf.getvalue()
+
+
+def encode_bom_csv(report):
+    """Serialize a BOM report into RFC-4180 CSV bytes compatible with rocko-data-studio."""
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow([
+        "source", "material", "process", "density_g_cm3", "cost_per_kg_usd",
+        "quantity", "solid_volume_cm3", "effective_volume_cm3",
+        "unit_weight_g", "total_weight_g", "unit_cost_usd", "total_cost_usd",
+        "print_time_minutes", "print_time_formatted", "nozzle_temp_c", "bed_temp_c",
+    ])
+    for row in report.get("material_comparison", []):
+        writer.writerow([
+            report.get("source", ""),
+            row.get("material", ""),
+            row.get("process", ""),
+            row.get("density_g_cm3", ""),
+            row.get("cost_per_kg_usd", ""),
+            report.get("quantity", 1),
+            report.get("solid_volume_cm3", ""),
+            row.get("effective_volume_cm3", ""),
+            row.get("unit_weight_g", ""),
+            row.get("total_weight_g", ""),
+            row.get("unit_cost_usd", ""),
+            row.get("total_cost_usd", ""),
+            row.get("print_time_minutes", ""),
+            row.get("print_time_formatted", ""),
+            row.get("nozzle_temp_c", ""),
+            row.get("bed_temp_c", ""),
+        ])
+    return buf.getvalue().encode("utf-8")
+
+
 def destination(output_dir, filename, suffix, data_dir, workspace_root):
     data_root = absolute_path(data_dir)
     default = data_root / "exports"
@@ -175,14 +262,14 @@ def _ensure_no_symlink_chain(directory, root, *, create_root=False):
     cursor = Path(parts[0])
     for segment in parts[1:]:
         cursor = cursor / segment
-        if cursor.is_symlink():
+        if safe_fs.is_symlink_or_reparse(cursor):
             raise CadError(403, "path_forbidden", "Export directories must be real directories.")
         if cursor.is_relative_to(root) and (not paths_equal(cursor, root) or create_root):
             try:
                 cursor.mkdir(exist_ok=True)
             except FileExistsError:
                 pass
-        if cursor.is_symlink() or not cursor.is_dir() or not paths_equal(cursor.resolve(), cursor):
+        if safe_fs.is_symlink_or_reparse(cursor) or not cursor.is_dir() or not paths_equal(cursor.resolve(), cursor):
             raise CadError(403, "path_forbidden", "Export directories must be real directories.")
     return cursor
 
@@ -221,7 +308,7 @@ def write_export(path, root, data, *, create_root=False):
     with directory_handle(path.parent, root, create_root=create_root) as directory:
         if isinstance(directory, Path):
             target = directory / path.name
-            if target.is_symlink():
+            if safe_fs.is_symlink_or_reparse(target):
                 raise CadError(403, "path_forbidden", "Export target must be a regular file.")
             if target.exists():
                 destination_stat = target.lstat()
@@ -272,24 +359,29 @@ def write_export(path, root, data, *, create_root=False):
 OPENSCAD_LICENSE = "GPL-2.0-or-later + CGAL — user-installed external CLI"
 
 _SCAD_SOLIDS = {
-    "planetary_flange": """flange_h = min(max(4, height * 0.19), height * 0.32, 16);
-barrel_r = outer_diameter / 2 - min(max(1.8, (outer_diameter - bore_diameter) * 0.14), height * 0.14);
-bolt_r = (outer_diameter / 2 + flange_diameter / 2 - 1.6) / 2;
-difference() {
+    "planetary_flange": """difference() {
     union() {
-        cylinder(d=flange_diameter, h=flange_h);
-        cylinder(r=barrel_r, h=height * 0.87);
-        cylinder(r=bore_diameter / 2 + (barrel_r - bore_diameter / 2) * 0.56, h=height);
+        cylinder(r=r_flange, h=h_flange);
+        cylinder(r=r_root, h=z_fin_top);
+        translate([0, 0, z_fin_top]) cylinder(r=r_upper_step, h=z_step_top - z_fin_top);
+        translate([0, 0, z_step_top]) cylinder(r=r_pilot, h=height - z_step_top);
         for (i = [0 : fin_count - 1])
             rotate([0, 0, i * 360 / fin_count])
-                translate([barrel_r - 1, -1.7, height * 0.26])
-                    cube([outer_diameter / 2 - barrel_r + 1, 3.4, height * 0.49]);
+                translate([r_root - 1.0, -1.7, z_fin_bot])
+                    cube([fin_depth + 1.4, 3.4, z_fin_top - z_fin_bot]);
     }
-    translate([0, 0, -eps]) cylinder(d=bore_diameter, h=height + 2*eps);
+    translate([0, 0, -eps]) cylinder(r=r_bore, h=height + 2*eps);
+    translate([0, 0, -eps]) cylinder(r=r_bearing_seat, h=z_seat_top + eps);
+    rotate([0, 0, 126])
+        translate([r_bore - kw_depth, -2.1, z_bore_taper_top])
+            cube([kw_depth * 2.0, 4.2, height - z_bore_taper_top + eps]);
     for (k = [0 : bolt_holes - 1])
-        rotate([0, 0, (k + 0.5) * 360 / bolt_holes])
-            translate([bolt_r, 0, -eps])
-                cylinder(d=5.2, h=flange_h + 2*eps);
+        rotate([0, 0, (k + 0.5) * 360 / bolt_holes]) {
+            translate([r_bolt, 0, -eps])
+                cylinder(r=r_bolt_hole, h=h_flange + 2*eps);
+            translate([r_bolt, 0, h_flange - csk_depth])
+                cylinder(r1=r_bolt_hole, r2=r_csk, h=csk_depth + eps);
+        }
 }""",
     "spacer_ring": """difference() {
     cylinder(d=outer_diameter, h=height);
@@ -321,6 +413,15 @@ def build_openscad_script(part):
     values = parameters(template, part["params"])
     lines = ["// Dimensions in millimeters", "$fn = 64;", "eps = 0.001;"]
     lines.extend(f"{key} = {value};" for key, value in values.items())
+    if template == "planetary_flange":
+        d = _planetary_flange_dims(values)
+        for k in (
+            "r_flange", "h_flange", "r_root", "z_fin_bot", "z_fin_top", "fin_depth",
+            "r_upper_step", "z_step_top", "r_pilot", "r_bore", "r_bearing_seat",
+            "z_seat_top", "kw_depth", "z_bore_taper_top", "r_bolt", "r_bolt_hole",
+            "r_csk", "csk_depth",
+        ):
+            lines.append(f"{k} = {round(float(d[k]), 6)};")
     return ("\n".join([*lines, "", _SCAD_SOLIDS[template], ""])).encode("ascii")
 
 

@@ -22,6 +22,7 @@ import urllib.request
 from uuid import uuid4
 import zipfile
 
+from rocko_core import processes, safe_fs
 from storage import CadError, absolute_path
 
 
@@ -148,8 +149,12 @@ def _is_c_drive_path(path_value):
 
 def validate_data_dir(data_dir):
     path = absolute_path(data_dir)
-    if path.is_symlink():
-        raise CadError(403, "path_forbidden", "Data directory must not be a symlink.")
+    if safe_fs.is_symlink_or_reparse(path):
+        raise CadError(403, "path_forbidden", "Data directory must not be a symlink or reparse point.")
+    try:
+        safe_fs.check_no_symlinks_on_ancestors(path)
+    except safe_fs.UnsafePathError as exc:
+        raise CadError(403, "path_forbidden", str(exc)) from exc
     resolved = path.resolve()
     if _is_c_drive_path(resolved):
         raise CadError(403, "path_forbidden", "C: drive paths are prohibited for CAD runtime storage.")
@@ -157,8 +162,8 @@ def validate_data_dir(data_dir):
 
 
 def _assert_not_symlink(path, label="path"):
-    if path.is_symlink():
-        raise CadError(403, "path_forbidden", f"Symlinks are forbidden for {label}.")
+    if safe_fs.is_symlink_or_reparse(path):
+        raise CadError(403, "path_forbidden", f"Symlinks or reparse points are forbidden for {label}.")
 
 
 def _assert_dir_chain_safe(root, target):
@@ -188,42 +193,8 @@ def runtime_paths(data_dir, backend=None):
     return runtime_root, tmp_root, backend_dir
 
 
-def _pid_alive(pid):
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        return False
-    if os.name == "nt":
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            kernel32.OpenProcess.restype = wintypes.HANDLE
-            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel32.CloseHandle.restype = wintypes.BOOL
-
-            handle = kernel32.OpenProcess(0x1000, False, int(pid))
-            if not handle:
-                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED
-            try:
-                exit_code = wintypes.DWORD(0)
-                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code))
-                return bool(ok and exit_code.value == 259)  # STILL_ACTIVE
-            finally:
-                kernel32.CloseHandle(handle)
-        except Exception:
-            return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+def _pid_alive(pid, expected_create_time=None):
+    return processes.is_pid_alive(pid, expected_create_time=expected_create_time)
 
 
 _STALE_TMP_PREFIXES = (".stage-", ".backup-", ".dl-", ".install-", ".wrap-")
@@ -301,7 +272,8 @@ def _active_backend_lock(lock_file):
         except OSError:
             pass
         return None
-    if _pid_alive(pid):
+    create_time = data.get("create_time")
+    if _pid_alive(pid, expected_create_time=create_time if isinstance(create_time, int) else None):
         return data
     try:
         lock_file.unlink()
@@ -318,7 +290,13 @@ def backend_busy_lock(data_dir, backend, operation):
     _assert_not_symlink(lock_file, "backend lock file")
     token = uuid4().hex
     payload = json.dumps(
-        {"pid": os.getpid(), "token": token, "operation": operation, "started_at": _now_iso()}
+        {
+            "pid": os.getpid(),
+            "create_time": processes.get_process_creation_time(os.getpid()),
+            "token": token,
+            "operation": operation,
+            "started_at": _now_iso(),
+        }
     ).encode("utf-8")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW_FLAG
     for attempt in range(2):
@@ -494,7 +472,7 @@ def _fetch_json(url, timeout=30):
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Rocko-CAD-Studio/0.3.6",
+            "User-Agent": "Rocko-CAD-Studio/0.5.0",
             "Accept": "application/vnd.github+json",
         },
     )
@@ -512,7 +490,7 @@ def _fetch_json(url, timeout=30):
 
 def _fetch_text(url, timeout=30, max_bytes=262144):
     _validate_download_url(url)
-    req = urllib.request.Request(url, headers={"User-Agent": "Rocko-CAD-Studio/0.3.6"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Rocko-CAD-Studio/0.5.0"})
     opener = _http_opener()
     try:
         with opener.open(req, timeout=timeout) as resp:
@@ -591,7 +569,7 @@ def _download_file(url, dest_path, tmp_root, timeout=DEFAULT_INSTALL_TIMEOUT, ma
     tmp_file = tmp_root / (".dl-" + uuid4().hex + ".part")
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "Rocko-CAD-Studio/0.3.6"},
+        headers={"User-Agent": "Rocko-CAD-Studio/0.5.0"},
     )
     opener = _http_opener()
     digest = hashlib.sha256()

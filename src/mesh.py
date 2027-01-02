@@ -754,12 +754,35 @@ def cadquery_shape(template, params):
         solid = solid.cut(
             cq.Solid.makeCylinder(d["r_bore"], d["height"] + 0.2, cq.Vector(0, 0, -0.1))
         )
+        # H01 parity: stepped bearing seat, bore keyway, and countersunk bolt circle matching stdlib planetary_flange
+        solid = solid.cut(
+            cq.Solid.makeCylinder(d["r_bearing_seat"], d["z_seat_top"] + 0.1, cq.Vector(0, 0, -0.1))
+        )
+        kw_h = max(0.5, d["height"] - d["z_bore_taper_top"])
+        kw_ang = math.radians(126.0)
+        kw_box = cq.Solid.makeBox(
+            d["kw_depth"] * 2.0,
+            4.2,
+            kw_h + 0.2,
+            cq.Vector(d["r_bore"] - d["kw_depth"], -2.1, d["z_bore_taper_top"]),
+        )
+        if hasattr(kw_box, "rotate"):
+            kw_box = kw_box.rotate(cq.Vector(0, 0, 0), cq.Vector(0, 0, 1), math.degrees(kw_ang))
+        solid = solid.cut(kw_box)
         for idx in range(d["bolt_holes"]):
             angle = (idx + 0.5) * math.tau / d["bolt_holes"]
             bx = d["r_bolt"] * math.cos(angle)
             by = d["r_bolt"] * math.sin(angle)
             hole = cq.Solid.makeCylinder(d["r_bolt_hole"], d["h_flange"] + 0.2, cq.Vector(bx, by, -0.1))
             solid = solid.cut(hole)
+            if hasattr(cq.Solid, "makeCone"):
+                csk = cq.Solid.makeCone(
+                    d["r_bolt_hole"],
+                    d["r_csk"],
+                    d["csk_depth"] + 0.05,
+                    cq.Vector(bx, by, d["h_flange"] - d["csk_depth"]),
+                )
+                solid = solid.cut(csk)
     else:
         solid = None
         for feature in features(template, params):
@@ -812,6 +835,15 @@ def manifold_mesh(template, params):
         solid -= md.Manifold.cylinder(d["height"] + 0.2, d["r_bore"], circular_segments=64).translate(
             (0, 0, -0.1)
         )
+        # H01 parity: stepped bearing seat, bore keyway, and countersunk bolt circle matching stdlib planetary_flange
+        solid -= md.Manifold.cylinder(d["z_seat_top"] + 0.1, d["r_bearing_seat"], circular_segments=64).translate(
+            (0, 0, -0.1)
+        )
+        kw_h = max(0.5, d["height"] - d["z_bore_taper_top"])
+        kw_box = md.Manifold.cube((d["kw_depth"] * 2.0, 4.2, kw_h + 0.2)).translate(
+            (d["r_bore"] - d["kw_depth"], -2.1, d["z_bore_taper_top"])
+        ).rotate((0.0, 0.0, 126.0))
+        solid -= kw_box
         for idx in range(d["bolt_holes"]):
             angle = (idx + 0.5) * math.tau / d["bolt_holes"]
             bx = d["r_bolt"] * math.cos(angle)
@@ -819,6 +851,9 @@ def manifold_mesh(template, params):
             solid -= md.Manifold.cylinder(
                 d["h_flange"] + 0.2, d["r_bolt_hole"], circular_segments=32
             ).translate((bx, by, -0.1))
+            solid -= md.Manifold.cylinder(
+                d["csk_depth"] + 0.05, d["r_bolt_hole"], d["r_csk"], circular_segments=32
+            ).translate((bx, by, d["h_flange"] - d["csk_depth"]))
     else:
         solid = None
         for feature in features(template, params):
@@ -856,7 +891,7 @@ def face_normal(a, b, c):
     return cross(tuple(y-x for x, y in zip(a, b)), tuple(y-x for x, y in zip(a, c)))
 
 
-def stats(mesh):
+def stats(mesh, *, overhang_angle_deg=45.0):
     low = tuple(min(axis) for axis in zip(*mesh.vertices))
     high = tuple(max(axis) for axis in zip(*mesh.vertices))
     size = tuple(round(b-a, 8) for a, b in zip(low, high))
@@ -864,6 +899,11 @@ def stats(mesh):
     oriented = Counter()
     volumes = []
     overhangs = 0
+    overhang_area_mm2 = 0.0
+    max_overhang_angle = 0.0
+    bed_contact_area_mm2 = 0.0
+    surface_area_mm2 = 0.0
+    overhang_limit_deg = float(overhang_angle_deg)
     for i, j, k in mesh.faces:
         for a, b in ((i, j), (j, k), (k, i)):
             edges[min(a, b), max(a, b)] += 1
@@ -871,19 +911,66 @@ def stats(mesh):
         a, b, c = [mesh.vertices[idx] for idx in (i, j, k)]
         volumes.append(sum(x*y for x, y in zip(a, cross(b, c))) / 6)
         normal = face_normal(a, b, c)
-        if normal[2] < -math.hypot(*normal) / math.sqrt(2) and max(a[2], b[2], c[2]) > low[2] + 1e-7:
-            overhangs += 1
+        mag = math.hypot(*normal)
+        tri_area = 0.5 * mag
+        surface_area_mm2 += tri_area
+        if mag > 1e-12:
+            nz_unit = normal[2] / mag
+            # Bed contact: downward-facing triangles lying on Z == low[2]
+            if nz_unit < -0.98 and max(abs(a[2] - low[2]), abs(b[2] - low[2]), abs(c[2] - low[2])) <= 1e-4:
+                bed_contact_area_mm2 += tri_area
+            elif nz_unit < -1e-6 and max(a[2], b[2], c[2]) > low[2] + 1e-7:
+                # Angle from vertical (0 deg = vertical wall, 90 deg = horizontal ceiling)
+                slope_from_vert = math.degrees(math.asin(min(1.0, max(0.0, -nz_unit))))
+                if slope_from_vert > max_overhang_angle:
+                    max_overhang_angle = slope_from_vert
+                if slope_from_vert > overhang_limit_deg + 1e-4:
+                    overhangs += 1
+                    overhang_area_mm2 += tri_area
 
+    open_edges = sum(1 for count in edges.values() if count < 2)
+    non_manifold_edges = sum(
+        1 for (a, b), count in edges.items()
+        if count > 2 or (count == 2 and oriented[a, b] != oriented[b, a])
+    )
     bbox = dict(min=low, max=high, size=size, width=size[0], depth=size[1], height=size[2])
     volume = abs(math.fsum(volumes))
+    footprint_mm2 = max(1e-6, size[0] * size[1])
     return dict(
         vertex_count=len(mesh.vertices), face_count=len(mesh.faces), triangle_count=len(mesh.faces),
         bounding_box_mm=bbox, bounds_mm=bbox, volume_mm3=round(volume, 8),
         volume_cm3=round(volume / 1000, 9),
-        watertight=bool(edges) and all(count == 2 and oriented[a, b] == oriented[b, a]
-                                      for (a, b), count in edges.items()),
+        surface_area_cm2=round(surface_area_mm2 / 100.0, 4),
+        watertight=bool(edges) and open_edges == 0 and non_manifold_edges == 0,
+        open_edge_count=open_edges,
+        non_manifold_edge_count=non_manifold_edges,
         overhang_face_count=overhangs,
+        overhang_area_mm2=round(overhang_area_mm2, 4),
+        max_overhang_angle_deg=round(max_overhang_angle, 2),
+        bed_contact_area_mm2=round(bed_contact_area_mm2, 4),
+        bed_adhesion_ratio=round(min(1.0, bed_contact_area_mm2 / footprint_mm2), 4),
     )
+
+
+def section_slice(mesh, z_mm):
+    """Compute exact 2D cross-section segments at horizontal plane Z = z_mm."""
+    z = float(z_mm)
+    segs = []
+    for i, j, k in mesh.faces:
+        a, b, c = mesh.vertices[i], mesh.vertices[j], mesh.vertices[k]
+        pts = []
+        for p, q in ((a, b), (b, c), (c, a)):
+            zp, zq = p[2], q[2]
+            if (zp < z <= zq) or (zq < z <= zp):
+                t = (z - zp) / (zq - zp)
+                pts.append((round(p[0] + t * (q[0] - p[0]), 4), round(p[1] + t * (q[1] - p[1]), 4)))
+        if len(pts) == 2 and math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]) > 1e-5:
+            segs.append([pts[0][0], pts[0][1], pts[1][0], pts[1][1]])
+    return {
+        "z_mm": round(z, 4),
+        "segment_count": len(segs),
+        "segments": segs[:320],
+    }
 
 
 def min_wall(template, p):

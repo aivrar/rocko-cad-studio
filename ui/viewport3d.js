@@ -2182,6 +2182,11 @@ export class CadViewport3D {
     this._rafId = null;
     this._resizeObserver = null;
     this._onInteraction = typeof options.onInteraction === 'function' ? options.onInteraction : null;
+    this._onCaliperChange = typeof options.onCaliperChange === 'function' ? options.onCaliperChange : null;
+    this.sectionEnabled = false;
+    this.sectionRatio = 1.0;
+    this.caliperEnabled = false;
+    this.caliperPoints = [];
 
     if (this.canvas) {
       this._bindEvents();
@@ -2191,7 +2196,9 @@ export class CadViewport3D {
 
   setMesh(meshData, autoFit = false) {
     const prevBbox = this.mesh.metrics?.bounding_box;
-    const hadVertices = this.mesh.vertices.length > 0;
+    const prevVertCount = this.mesh.vertices.length;
+    const prevFaceCount = this.mesh.faces.length;
+    const hadVertices = prevVertCount > 0;
     const vertices = Array.isArray(meshData?.vertices) ? meshData.vertices : [];
     const faces = Array.isArray(meshData?.faces) ? meshData.faces : [];
     const faceTags = Array.isArray(meshData?.faceTags) ? meshData.faceTags : [];
@@ -2209,10 +2216,35 @@ export class CadViewport3D {
       metrics,
     };
 
+    // M17: Reset caliper points whenever topology, bounds, or selected endpoint vertices change
+    const nextBbox = metrics?.bounding_box;
+    const boundsChanged =
+      autoFit ||
+      prevVertCount !== vertices.length ||
+      prevFaceCount !== faces.length ||
+      !prevBbox ||
+      !nextBbox ||
+      prevBbox.min.some((v, idx) => Math.abs(v - nextBbox.min[idx]) > 0.01) ||
+      prevBbox.max.some((v, idx) => Math.abs(v - nextBbox.max[idx]) > 0.01);
+    const missingEndpoint =
+      this.caliperPoints.length > 0 &&
+      this.caliperPoints.some(
+        (pt) =>
+          !vertices.some(
+            (v) =>
+              Math.abs(v[0] - pt[0]) <= 1e-3 &&
+              Math.abs(v[1] - pt[1]) <= 1e-3 &&
+              Math.abs(v[2] - pt[2]) <= 1e-3
+          )
+      );
+    if ((boundsChanged || missingEndpoint) && this.caliperPoints.length > 0) {
+      this.caliperPoints = [];
+      if (this._onCaliperChange) this._onCaliperChange(null);
+    }
+
     if (autoFit) {
       this.fitToMesh();
     } else {
-      const nextBbox = metrics?.bounding_box;
       if (hadVertices && prevBbox && nextBbox && vertices.length > 0) {
         const prevCx = (prevBbox.min[0] + prevBbox.max[0]) * 0.5;
         const prevCy = (prevBbox.min[1] + prevBbox.max[1]) * 0.5;
@@ -2253,7 +2285,86 @@ export class CadViewport3D {
     if (flag === 'grid') this.showGrid = Boolean(enabled);
     if (flag === 'dimensions') this.showDimensions = Boolean(enabled);
     if (flag === 'bed') this.showBed = Boolean(enabled);
+    if (flag === 'section') this.sectionEnabled = Boolean(enabled);
+    if (flag === 'caliper') {
+      this.caliperEnabled = Boolean(enabled);
+      if (!this.caliperEnabled) {
+        this.caliperPoints = [];
+      } else if (this.caliperPoints.length < 2 && this.mesh.metrics?.bounding_box) {
+        const bb = this.mesh.metrics.bounding_box;
+        this.caliperPoints = [bb.min.slice(), bb.max.slice()];
+      }
+      if (this._onCaliperChange) this._onCaliperChange(this.getCaliperMeasurement());
+    }
     this.requestRender();
+  }
+
+  setSectionPlane(enabled, ratio = this.sectionRatio) {
+    this.sectionEnabled = Boolean(enabled);
+    this.sectionRatio = clamp(Number(ratio), 0.02, 1.0);
+    if (this.sectionEnabled && this.caliperPoints.length > 0) {
+      const sectionZ = this.getSectionZMm();
+      if (this.caliperPoints.some((pt) => pt[2] > sectionZ + 1e-4)) {
+        this.caliperPoints = [];
+        if (this._onCaliperChange) this._onCaliperChange(null);
+      }
+    }
+    this.requestRender();
+  }
+
+  getSectionZMm() {
+    const bb = this.mesh.metrics?.bounding_box;
+    if (!bb) return 0;
+    return bb.min[2] + bb.size[2] * this.sectionRatio;
+  }
+
+  getCaliperMeasurement() {
+    if (!this.caliperEnabled || this.caliperPoints.length < 2) return null;
+    const [a, b] = this.caliperPoints;
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const dz = b[2] - a[2];
+    return {
+      a: a.map((v) => Math.round(v * 100) / 100),
+      b: b.map((v) => Math.round(v * 100) / 100),
+      dx: Math.round(Math.abs(dx) * 100) / 100,
+      dy: Math.round(Math.abs(dy) * 100) / 100,
+      dz: Math.round(Math.abs(dz) * 100) / 100,
+      distance_mm: Math.round(Math.hypot(dx, dy, dz) * 100) / 100,
+    };
+  }
+
+  _pickNearestVertex(clientX, clientY) {
+    if (!this.canvas || !this.mesh.vertices.length) return null;
+    const rect = typeof this.canvas.getBoundingClientRect === 'function'
+      ? this.canvas.getBoundingClientRect()
+      : { left: 0, top: 0, width: this._cssW || 640, height: this._cssH || 400 };
+    const mx = clientX - rect.left;
+    const my = clientY - rect.top;
+    const w = this._cssW || rect.width || 640;
+    const h = this._cssH || rect.height || 400;
+    const camera = {
+      yaw: this.yaw,
+      pitch: this.pitch,
+      distance: this.distance,
+      target: this.target,
+      projection: this.projection,
+      basis: buildCameraBasis(this.yaw, this.pitch),
+    };
+    let bestPt = null;
+    let bestDist2 = 400; // within 20 px
+    const sectionZ = this.sectionEnabled ? this.getSectionZMm() : Infinity;
+    for (let i = 0; i < this.mesh.vertices.length; i += 1) {
+      if (this.sectionEnabled && this.mesh.vertices[i][2] > sectionZ + 1e-4) continue;
+      const p = projectPoint3D(this.mesh.vertices[i], camera, w, h);
+      if (!p) continue;
+      const d2 = (p.sx - mx) * (p.sx - mx) + (p.sy - my) * (p.sy - my);
+      if (d2 < bestDist2) {
+        bestDist2 = d2;
+        bestPt = this.mesh.vertices[i].slice();
+      }
+    }
+    return bestPt;
   }
 
   setViewPreset(preset) {
@@ -2444,6 +2555,14 @@ export class CadViewport3D {
 
     this._drawMesh(ctx, camera, w, h, pal);
 
+    if (this.sectionEnabled && this.mesh.vertices.length > 0) {
+      this._drawSectionOverlay(ctx, camera, w, h);
+    }
+
+    if (this.caliperEnabled && this.caliperPoints.length > 0) {
+      this._drawCaliperOverlay(ctx, camera, w, h, pal);
+    }
+
     if (this.showDimensions && this.mesh.vertices.length > 0) {
       this._drawDimensionCallouts(ctx, camera, w, h, pal);
     }
@@ -2629,11 +2748,65 @@ export class CadViewport3D {
 
     const isXray = this.renderMode === 'xray';
     const showEdges = this.renderMode === 'shaded_edges';
+    const sectionZ = this.sectionEnabled ? this.getSectionZMm() : Infinity;
     const isFrontFace = new Uint8Array(faces.length);
     const drawFaces = [];
 
+    const clipTriBelowZ = (va, vb, vc, zLim) => {
+      const poly = [va, vb, vc];
+      const out = [];
+      for (let k = 0; k < 3; k += 1) {
+        const p = poly[k];
+        const q = poly[(k + 1) % 3];
+        const pIn = p[2] <= zLim + 1e-5;
+        const qIn = q[2] <= zLim + 1e-5;
+        if (pIn && qIn) {
+          out.push(q);
+        } else if (pIn && !qIn) {
+          const dz = q[2] - p[2];
+          const t = Math.abs(dz) > 1e-9 ? clamp((zLim - p[2]) / dz, 0, 1) : 0.5;
+          out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, zLim]);
+        } else if (!pIn && qIn) {
+          const dz = q[2] - p[2];
+          const t = Math.abs(dz) > 1e-9 ? clamp((zLim - p[2]) / dz, 0, 1) : 0.5;
+          out.push([p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, zLim]);
+          out.push(q);
+        }
+      }
+      if (out.length === 3) return [[out[0], out[1], out[2]]];
+      if (out.length === 4) return [[out[0], out[1], out[2]], [out[0], out[2], out[3]]];
+      return [];
+    };
+
     for (let i = 0; i < faces.length; i += 1) {
       const [ia, ib, ic] = faces[i];
+      if (this.sectionEnabled) {
+        const va = vertices[ia];
+        const vb = vertices[ib];
+        const vc = vertices[ic];
+        const aIn = va[2] <= sectionZ + 1e-5;
+        const bIn = vb[2] <= sectionZ + 1e-5;
+        const cIn = vc[2] <= sectionZ + 1e-5;
+        if (!aIn && !bIn && !cIn) continue;
+        if (!aIn || !bIn || !cIn) {
+          // M17: Geometrically clip straddling triangle at Z = sectionZ into 1 or 2 sub-triangles
+          const clippedTris = clipTriBelowZ(va, vb, vc, sectionZ);
+          for (const [ca, cb, cc] of clippedTris) {
+            const pa = projectPoint3D(ca, camera, w, h);
+            const pb = projectPoint3D(cb, camera, w, h);
+            const pc = projectPoint3D(cc, camera, w, h);
+            if (!pa || !pb || !pc) continue;
+            const screenCross = (pb.sx - pa.sx) * (pc.sy - pa.sy) - (pb.sy - pa.sy) * (pc.sx - pa.sx);
+            const front = screenCross < 0;
+            if (front) isFrontFace[i] = 1;
+            if (!isXray && !front) continue;
+            const avgDepth = (pa.depth + pb.depth + pc.depth) / 3.0;
+            const maxDepth = Math.max(pa.depth, pb.depth, pc.depth);
+            drawFaces.push({ index: i, pa, pb, pc, sortDepth: avgDepth * 0.85 + maxDepth * 0.15 });
+          }
+          continue;
+        }
+      }
       const pa = projected[ia];
       const pb = projected[ib];
       const pc = projected[ic];
@@ -2889,6 +3062,91 @@ export class CadViewport3D {
     ctx.restore();
   }
 
+  _drawSectionOverlay(ctx, camera, w, h) {
+    const bb = this.mesh.metrics?.bounding_box;
+    if (!bb) return;
+    const sz = this.getSectionZMm();
+    const pad = 6;
+    const rect = [
+      [bb.min[0] - pad, bb.min[1] - pad, sz],
+      [bb.max[0] + pad, bb.min[1] - pad, sz],
+      [bb.max[0] + pad, bb.max[1] + pad, sz],
+      [bb.min[0] - pad, bb.max[1] + pad, sz],
+    ];
+    ctx.save();
+    if (typeof ctx.setLineDash === 'function') ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.78)';
+    ctx.lineWidth = 1.25;
+    for (let i = 0; i < 4; i += 1) {
+      this._drawLine3D(ctx, rect[i], rect[(i + 1) % 4], camera, w, h);
+    }
+    if (typeof ctx.setLineDash === 'function') ctx.setLineDash([]);
+    // Draw exact cross-section cut contour on Z = sz
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.9;
+    const { vertices, faces } = this.mesh;
+    for (let i = 0; i < faces.length; i += 1) {
+      const [ia, ib, ic] = faces[i];
+      const pts = [vertices[ia], vertices[ib], vertices[ic]];
+      const hits = [];
+      for (const [p, q] of [[pts[0], pts[1]], [pts[1], pts[2]], [pts[2], pts[0]]]) {
+        if ((p[2] < sz && q[2] >= sz) || (q[2] < sz && p[2] >= sz)) {
+          const t = (sz - p[2]) / (q[2] - p[2]);
+          hits.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]), sz]);
+        }
+      }
+      if (hits.length === 2) {
+        this._drawLine3D(ctx, hits[0], hits[1], camera, w, h);
+      }
+    }
+    ctx.restore();
+  }
+
+  _drawCaliperOverlay(ctx, camera, w, h, pal) {
+    ctx.save();
+    const pts = this.caliperPoints;
+    const p0 = projectPoint3D(pts[0], camera, w, h);
+    if (p0) {
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.arc(p0.sx, p0.sy, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    if (pts.length >= 2) {
+      const p1 = projectPoint3D(pts[1], camera, w, h);
+      if (p0 && p1) {
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(p0.sx, p0.sy);
+        ctx.lineTo(p1.sx, p1.sy);
+        ctx.stroke();
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.arc(p1.sx, p1.sy, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+        const m = this.getCaliperMeasurement();
+        if (m) {
+          const label = `D=${m.distance_mm.toFixed(2)} mm (dX ${m.dx}, dY ${m.dy}, dZ ${m.dz})`;
+          const mx = (p0.sx + p1.sx) * 0.5;
+          const my = (p0.sy + p1.sy) * 0.5 - 14;
+          ctx.font = '700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+          const tw = (typeof ctx.measureText === 'function' ? ctx.measureText(label).width : label.length * 6.5) + 12;
+          ctx.fillStyle = pal.dimBg;
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 1.1;
+          ctx.fillRect(mx - tw * 0.5, my - 9, tw, 18);
+          ctx.strokeRect(mx - tw * 0.5, my - 9, tw, 18);
+          ctx.fillStyle = pal.dimCyanText;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(label, mx, my);
+        }
+      }
+    }
+    ctx.restore();
+  }
+
   _drawAxisTriad(ctx, camera, _w, h, pal) {
     const cx = 44;
     const cy = h - 44;
@@ -2958,6 +3216,19 @@ export class CadViewport3D {
 
     canvas.addEventListener('pointerdown', (ev) => {
       canvas.focus();
+      if (this.caliperEnabled && ev.button === 0 && !ev.shiftKey) {
+        const picked = this._pickNearestVertex(ev.clientX, ev.clientY);
+        if (picked) {
+          if (this.caliperPoints.length >= 2) {
+            this.caliperPoints = [picked];
+          } else {
+            this.caliperPoints.push(picked);
+          }
+          if (this._onCaliperChange) this._onCaliperChange(this.getCaliperMeasurement());
+          this.requestRender();
+          return;
+        }
+      }
       const isPan = ev.button === 1 || ev.button === 2 || ev.shiftKey;
       this._drag = {
         pointerId: ev.pointerId,

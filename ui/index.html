@@ -68,7 +68,7 @@
 
     <!-- Main 3-Column Parametric CAD Workbench -->
     <main class="workbench-grid">
-      <!-- Left Column: Parametric Millimeter Sliders + Feature Tree -->
+      <!-- Left Column: Parametric Millimeter Sliders + Feature Tree & Rollback -->
       <aside class="panel-column panel-left" aria-label="Parametric Controls and Feature Tree">
         <section class="card" aria-labelledby="heading-params">
           <div class="card-header">
@@ -88,10 +88,15 @@
         <section class="card card-grow" aria-labelledby="heading-features">
           <div class="card-header">
             <div>
-              <h2 id="heading-features">Feature Tree</h2>
-              <p class="card-subtitle">CSG Primitives &amp; Boolean Ops</p>
+              <h2 id="heading-features">Feature Tree &amp; Rollback</h2>
+              <p class="card-subtitle">Dependency DAG · Suppress &amp; Rollback</p>
             </div>
             <span id="feature-count-badge" class="pill pill-mono">2 nodes</span>
+          </div>
+
+          <div class="rollback-bar">
+            <label for="feature-rollback-slider" id="feature-rollback-label" class="rollback-label">Rollback: End</label>
+            <input id="feature-rollback-slider" type="range" class="input-range" min="-1" max="5" step="1" value="5" aria-label="Feature tree rollback position">
           </div>
 
           <div id="feature-tree-list" class="feature-list" role="list"></div>
@@ -113,8 +118,8 @@
         </section>
       </aside>
 
-      <!-- Center Column: 3D Canvas Viewport + Built-in CadQuery Script Editor -->
-      <section class="center-stage" aria-label="3D Viewport and CadQuery Editor">
+      <!-- Center Column: 3D Canvas Viewport (Section Plane + Caliper) + Pro Engineering Tab Deck -->
+      <section class="center-stage" aria-label="3D Viewport and Pro CAD Editors">
         <div class="viewport-card">
           <div class="viewport-toolbar" role="toolbar" aria-label="3D Viewport Controls">
             <div id="render-mode-group" class="seg-group" role="group" aria-label="Render Shading Mode">
@@ -137,10 +142,22 @@
               <button id="btn-fit-view" type="button" class="seg-btn">Fit</button>
             </div>
 
-            <div class="seg-group" role="group" aria-label="Viewport Overlays">
+            <div class="seg-group" role="group" aria-label="Viewport Overlays and Inspection">
               <button id="btn-toggle-grid" type="button" class="seg-btn active" aria-pressed="true">Grid (mm)</button>
               <button id="btn-toggle-dims" type="button" class="seg-btn active" aria-pressed="true">Dims</button>
               <button id="btn-toggle-bed" type="button" class="seg-btn" aria-pressed="false">Bed 220x220x250</button>
+              <button id="btn-toggle-section" type="button" class="seg-btn" aria-pressed="false">Section Z</button>
+              <button id="btn-toggle-caliper" type="button" class="seg-btn" aria-pressed="false">Caliper</button>
+            </div>
+          </div>
+
+          <div id="viewport-inspect-bar" class="inspect-bar hidden">
+            <div class="inspect-group">
+              <label for="section-plane-slider" id="section-plane-label">Section Z: 100%</label>
+              <input id="section-plane-slider" type="range" class="input-range inspect-slider" min="5" max="100" step="1" value="100">
+            </div>
+            <div class="inspect-group">
+              <span id="caliper-readout" class="pill pill-mono">Caliper: click 2 vertices</span>
             </div>
           </div>
 
@@ -162,50 +179,175 @@
           </div>
         </div>
 
-        <!-- Built-in CadQuery Script Editor -->
-        <section class="editor-card" aria-labelledby="heading-editor">
-          <div class="editor-header">
-            <div class="editor-title-cluster">
-              <h2 id="heading-editor">CadQuery Python Script</h2>
-              <span id="script-sha-badge" class="pill pill-mono" title="Optimistic lock expected_sha256">sha256: --------</span>
-              <span id="script-dirty-badge" class="pill pill-ok">Synced</span>
-              <span id="script-size-badge" class="pill pill-muted">0 B</span>
+        <!-- Pro Engineering Tab Deck -->
+        <section class="editor-card" aria-label="Pro Engineering Editors">
+          <div class="pro-tab-bar" role="tablist" aria-label="Engineering Workbench Modes">
+            <button type="button" class="pro-tab active" role="tab" aria-selected="true" data-pro-tab="script">CadQuery Script</button>
+            <button type="button" class="pro-tab" role="tab" aria-selected="false" data-pro-tab="sketch">Sketch &amp; Constraints</button>
+            <button type="button" class="pro-tab" role="tab" aria-selected="false" data-pro-tab="assembly">Assembly</button>
+            <button type="button" class="pro-tab" role="tab" aria-selected="false" data-pro-tab="drawing">2D Drawing</button>
+            <button type="button" class="pro-tab" role="tab" aria-selected="false" data-pro-tab="slicer">Slicer &amp; G-Code</button>
+          </div>
+
+          <!-- Tab 1: Built-in CadQuery Script Editor -->
+          <div class="pro-tab-panel" data-pro-panel="script">
+            <div class="editor-header">
+              <div class="editor-title-cluster">
+                <h2 id="heading-editor">CadQuery Python Script</h2>
+                <span id="script-sha-badge" class="pill pill-mono" title="Optimistic lock expected_sha256">sha256: --------</span>
+                <span id="script-dirty-badge" class="pill pill-ok">Synced</span>
+                <span id="script-size-badge" class="pill pill-muted">0 B</span>
+              </div>
+
+              <div class="editor-actions">
+                <label class="sr-only" for="script-snippet-select">Insert CadQuery Operation</label>
+                <select id="script-snippet-select" class="input-select input-sm">
+                  <option value="fillet">.edges("|Z").fillet(2.0)</option>
+                  <option value="hole">.faces("&gt;Z").workplane().hole(4.0)</option>
+                  <option value="shell">.faces("&gt;Z").shell(-2.0)</option>
+                  <option value="cbore">.faces("&gt;Z").workplane().cboreHole(3.2, 6.0, 2.0)</option>
+                  <option value="cut_slot">.faces("&gt;Z").workplane().slot2D(18.0, 4.0).cutThruAll()</option>
+                </select>
+                <button id="btn-script-insert" type="button" class="btn btn-xs btn-ghost">+ Snippet</button>
+                <button id="btn-script-sync" type="button" class="btn btn-xs btn-ghost" title="Regenerate CadQuery script from active parameters">Sync from Params</button>
+                <button id="btn-script-revert" type="button" class="btn btn-xs btn-ghost">Revert</button>
+                <button id="btn-script-save" type="button" class="btn btn-xs btn-primary">Validate &amp; Save Script</button>
+              </div>
             </div>
 
-            <div class="editor-actions">
-              <label class="sr-only" for="script-snippet-select">Insert CadQuery Operation</label>
-              <select id="script-snippet-select" class="input-select input-sm">
-                <option value="fillet">.edges("|Z").fillet(2.0)</option>
-                <option value="hole">.faces("&gt;Z").workplane().hole(4.0)</option>
-                <option value="shell">.faces("&gt;Z").shell(-2.0)</option>
-                <option value="cbore">.faces("&gt;Z").workplane().cboreHole(3.2, 6.0, 2.0)</option>
-                <option value="cut_slot">.faces("&gt;Z").workplane().slot2D(18.0, 4.0).cutThruAll()</option>
-              </select>
-              <button id="btn-script-insert" type="button" class="btn btn-xs btn-ghost">+ Snippet</button>
-              <button id="btn-script-sync" type="button" class="btn btn-xs btn-ghost" title="Regenerate CadQuery script from active parameters">Sync from Params</button>
-              <button id="btn-script-revert" type="button" class="btn btn-xs btn-ghost">Revert</button>
-              <button id="btn-script-save" type="button" class="btn btn-xs btn-primary">Validate &amp; Save Script</button>
+            <div id="script-status-banner" class="inline-alert hidden" role="alert"></div>
+
+            <textarea
+              id="cadquery-editor"
+              class="code-editor"
+              spellcheck="false"
+              autocapitalize="off"
+              autocomplete="off"
+              aria-label="CadQuery Python Script Editor"
+            ></textarea>
+            <div class="editor-footer">
+              <span>AST-checked sandbox: blocks os/subprocess/network &amp; disallowed path writes.</span>
+              <span>Optimistic concurrency: <code>expected_sha256</code></span>
             </div>
           </div>
 
-          <div id="script-status-banner" class="inline-alert hidden" role="alert"></div>
+          <!-- Tab 2: Interactive 2D Sketch & Constraint Solver -->
+          <div class="pro-tab-panel hidden" data-pro-panel="sketch">
+            <div class="editor-header">
+              <div class="editor-title-cluster">
+                <h2>2D Parametric Sketch &amp; Constraint Solver</h2>
+                <span id="sketch-status-pill" class="pill pill-accent">Ready</span>
+                <span id="sketch-dof-badge" class="pill pill-mono">DOF: 0</span>
+              </div>
+              <div class="editor-actions">
+                <select id="sketch-preset-select" class="input-select input-sm" aria-label="Sketch fixture preset">
+                  <option value="rect_hole">Dimensioned Plate + Center Hole</option>
+                  <option value="conflict_demo">Over-Constrained Conflict Fixture</option>
+                  <option value="slot_flange">Symmetric Mounting Slot</option>
+                </select>
+                <button id="btn-sketch-load-preset" type="button" class="btn btn-xs btn-ghost">Load Fixture</button>
+                <button id="btn-sketch-save" type="button" class="btn btn-xs btn-secondary">Save Sketch</button>
+                <button id="btn-constraint-solve" type="button" class="btn btn-xs btn-primary">Solve Constraints</button>
+              </div>
+            </div>
+            <div class="pro-split-grid">
+              <canvas id="sketch-canvas" class="pro-canvas" width="320" height="170" aria-label="2D Sketch Constraint Preview"></canvas>
+              <div class="pro-side-stack">
+                <div id="sketch-summary-box" class="receipt-box">
+                  <span class="muted-note">Load a sketch fixture and click Solve Constraints to verify DOF &amp; residuals.</span>
+                </div>
+                <ul id="sketch-diagnostics-list" class="check-list"></ul>
+              </div>
+            </div>
+          </div>
 
-          <textarea
-            id="cadquery-editor"
-            class="code-editor"
-            spellcheck="false"
-            autocapitalize="off"
-            autocomplete="off"
-            aria-label="CadQuery Python Script Editor"
-          ></textarea>
-          <div class="editor-footer">
-            <span>AST-checked sandbox: blocks os/subprocess/network &amp; disallowed path writes.</span>
-            <span>Optimistic concurrency: <code>expected_sha256</code></span>
+          <!-- Tab 3: Multi-Part Assembly & Interference Inspector -->
+          <div class="pro-tab-panel hidden" data-pro-panel="assembly">
+            <div class="editor-header">
+              <div class="editor-title-cluster">
+                <h2>Multi-Part Assembly &amp; Interference</h2>
+                <span id="asm-interference-badge" class="pill pill-ok">Clear</span>
+              </div>
+              <div class="editor-actions">
+                <button id="btn-asm-create" type="button" class="btn btn-xs btn-secondary">+ New Assembly</button>
+                <button id="btn-asm-add-part" type="button" class="btn btn-xs btn-ghost">+ Add Active Part</button>
+                <button id="btn-asm-check" type="button" class="btn btn-xs btn-primary">Check Interference</button>
+              </div>
+            </div>
+            <div class="rollback-bar">
+              <label for="asm-explode-slider" id="asm-explode-label" class="rollback-label">Explode: 0%</label>
+              <input id="asm-explode-slider" type="range" class="input-range" min="0" max="200" step="10" value="0" aria-label="Assembly exploded view offset">
+            </div>
+            <div id="asm-components-list" class="feature-list"></div>
+          </div>
+
+          <!-- Tab 4: 2D Orthographic Engineering Drawing Preview -->
+          <div class="pro-tab-panel hidden" data-pro-panel="drawing">
+            <div class="editor-header">
+              <div class="editor-title-cluster">
+                <h2>2D Dimensioned Orthographic Drawing</h2>
+                <span id="drawing-scale-badge" class="pill pill-mono">Scale 1:1</span>
+              </div>
+              <div class="editor-actions">
+                <select id="drawing-projection" class="input-select input-sm" aria-label="Drawing projection">
+                  <option value="third_angle">Third-Angle</option>
+                  <option value="first_angle">First-Angle</option>
+                </select>
+                <select id="drawing-format" class="input-select input-sm" aria-label="Drawing format">
+                  <option value="both">SVG + R12 DXF</option>
+                  <option value="svg">SVG Only</option>
+                  <option value="dxf">R12 DXF Only</option>
+                </select>
+                <button id="btn-drawing-export" type="button" class="btn btn-xs btn-primary">Export Drawing</button>
+              </div>
+            </div>
+            <div class="pro-split-grid">
+              <canvas id="drawing-canvas" class="pro-canvas" width="320" height="170" aria-label="2D Dimensioned Engineering Drawing Preview"></canvas>
+              <div id="drawing-receipt-box" class="receipt-box">
+                <span class="muted-note">Generates Front, Top, Right, and Isometric views with title block, tolerance note, and scale bar as SVG + R12 DXF.</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 5: Offline FDM Slicer & Layer-by-Layer G-Code Inspector -->
+          <div class="pro-tab-panel hidden" data-pro-panel="slicer">
+            <div class="editor-header">
+              <div class="editor-title-cluster">
+                <h2>Offline FDM Slicer &amp; G-Code Preview</h2>
+                <span id="gcode-layers-badge" class="pill pill-mono">0 layers</span>
+              </div>
+              <div class="editor-actions">
+                <select id="slice-profile" class="input-select input-sm" aria-label="Slicer profile">
+                  <option value="standard_020" selected>0.20 mm Std</option>
+                  <option value="quality_016">0.16 mm Quality</option>
+                  <option value="fine_012">0.12 mm Fine</option>
+                  <option value="draft_028">0.28 mm Draft</option>
+                </select>
+                <select id="slice-backend" class="input-select input-sm" aria-label="Slicer engine">
+                  <option value="stdlib" selected>Stdlib Slicer</option>
+                  <option value="orcaslicer">OrcaSlicer CLI</option>
+                  <option value="prusaslicer">PrusaSlicer CLI</option>
+                </select>
+                <button id="btn-slice-execute" type="button" class="btn btn-xs btn-primary">Slice Part</button>
+              </div>
+            </div>
+            <div class="pro-split-grid">
+              <div class="pro-side-stack">
+                <canvas id="gcode-layer-canvas" class="pro-canvas" width="320" height="145" aria-label="Layer-by-layer G-Code toolpath preview"></canvas>
+                <div class="rollback-bar">
+                  <label for="gcode-layer-slider" id="gcode-layer-label" class="rollback-label">Layer: 0 / 0</label>
+                  <input id="gcode-layer-slider" type="range" class="input-range" min="0" max="0" step="1" value="0" aria-label="G-code layer preview slider">
+                </div>
+              </div>
+              <div id="gcode-stats-box" class="receipt-box">
+                <span class="muted-note">Offline toolpath generation only (no direct machine control). Click Slice Part to generate and inspect G-code.</span>
+              </div>
+            </div>
           </div>
         </section>
       </section>
 
-      <!-- Right Column: 3D Printability Inspector + Export STL/OBJ/STEP + Optional Runtime Status -->
+      <!-- Right Column: 3D Printability + BOM + Export + Engines + Pack Readiness + Log -->
       <aside class="panel-column panel-right" aria-label="Printability, Export, and Runtime Readiness">
         <!-- 3D Printability & Tolerance Inspector -->
         <section class="card" aria-labelledby="heading-printability">
@@ -368,12 +510,12 @@
           </details>
         </section>
 
-        <!-- Export STL / OBJ / STEP-Plan -->
+        <!-- Export STL / 3MF / OBJ / STEP / BOM CSV -->
         <section class="card" aria-labelledby="heading-export">
           <div class="card-header">
             <div>
-              <h2 id="heading-export">Export STL / OBJ / STEP</h2>
-              <p class="card-subtitle">Verified SHA-256 Mesh Receipt</p>
+              <h2 id="heading-export">Export &amp; Artifact Exchange v1</h2>
+              <p class="card-subtitle">Verified SHA-256 Receipt (3D &amp; Data Studio)</p>
             </div>
           </div>
 
@@ -383,8 +525,10 @@
               <select id="export-format" class="input-select input-sm">
                 <option value="stl">Binary STL (.stl)</option>
                 <option value="stl_ascii">ASCII STL (.stl)</option>
+                <option value="3mf">3MF Package (.3mf)</option>
                 <option value="obj">Wavefront OBJ (.obj)</option>
-                <option value="step">STEP Export Plan (.step)</option>
+                <option value="step">B-Rep STEP (.step)</option>
+                <option value="bom_csv">BOM CSV (.csv -> Data Studio)</option>
               </select>
             </div>
             <div class="field-row">
@@ -398,13 +542,13 @@
               >
             </div>
             <div class="button-row">
-              <button id="btn-export-mesh" type="button" class="btn btn-sm btn-primary">Export Mesh / Plan</button>
+              <button id="btn-export-mesh" type="button" class="btn btn-sm btn-primary">Export Artifact</button>
               <button id="btn-download-local" type="button" class="btn btn-sm btn-ghost" title="Save local mesh preview file">Save Local File</button>
             </div>
           </div>
 
           <div id="export-receipt-box" class="receipt-box">
-            <span class="muted-note">No export receipt yet. Choose STL, OBJ, or STEP-plan and export.</span>
+            <span class="muted-note">No export receipt yet. Choose STL, 3MF, OBJ, STEP, or BOM CSV and export.</span>
           </div>
         </section>
 
@@ -419,7 +563,7 @@
           </div>
 
           <div class="runtime-meta-row">
-            <span>App: <strong id="runtime-version-val">v0.3.6</strong></span>
+            <span>App: <strong id="runtime-version-val">v0.5.0</strong></span>
             <span>DB: <strong id="runtime-db-val">cad_studio.sqlite3</strong></span>
             <span>Units: <strong id="runtime-units-val">mm</strong></span>
           </div>
@@ -455,6 +599,11 @@
           <div id="engine-output-box" class="receipt-box">
             <span class="muted-note">Install OpenSCAD, CadQuery, or FreeCAD above, then render or execute live.</span>
           </div>
+
+          <details class="bom-details" open>
+            <summary>Optional Pack Readiness (rocko-packs.json)</summary>
+            <div id="packs-readiness-list" class="packs-stack"></div>
+          </details>
         </section>
 
         <!-- Co-Drive Activity Log -->

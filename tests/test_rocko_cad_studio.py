@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import warnings
@@ -49,8 +50,18 @@ def _can_create_symlink(base_dir):
 class CadStudioTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
+        self.addCleanup(self._cleanup_temp)
         self.context = {"data_dir": self.temp.name, "workspace_root": self.temp.name}
+
+    def _cleanup_temp(self):
+        for attempt in range(6):
+            try:
+                self.temp.cleanup()
+                return
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.08 * (attempt + 1))
 
     def call_tool(self, tool, arguments=None, context=None):
         result = cad.invoke(tool, {} if arguments is None else arguments,
@@ -75,9 +86,9 @@ class CadStudioTests(unittest.TestCase):
         self.assertFalse(manifest["python"]["allow_source_builds"])
         names = {tool["name"] for tool in manifest["tools"]}
         self.assertEqual(names, set(cad.TOOLS))
-        self.assertEqual(len(names), 16)
-        self.assertEqual(manifest["version"], "0.3.6")
-        self.assertEqual(cad.VERSION, "0.3.6")
+        self.assertEqual(len(names), 23)
+        self.assertEqual(manifest["version"], "0.5.0")
+        self.assertEqual(cad.VERSION, "0.5.0")
         tools_by_name = {tool["name"]: tool for tool in manifest["tools"]}
         self.assertIn("data.write", tools_by_name["export_mesh"]["permissions"])
         self.assertIn("data.write", tools_by_name["openscad_plan"]["permissions"])

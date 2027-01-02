@@ -1,33 +1,76 @@
 """SQLite persistence and shared validation for local paths."""
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
-import stat
-import time
+
+from rocko_core import host_state, safe_fs
 
 
 DB_NAME = "cad_studio.sqlite3"
-HOST_DB_NAME = "app.sqlite3"
-HOST_APP_STATE_SCHEMA = """
-CREATE TABLE IF NOT EXISTS app_state (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    state_json TEXT NOT NULL DEFAULT '{}',
-    state_revision INTEGER NOT NULL DEFAULT 1,
-    updated_at_ns INTEGER NOT NULL DEFAULT 0,
-    last_actor_kind TEXT NOT NULL DEFAULT '',
-    last_actor_id TEXT NOT NULL DEFAULT '',
-    last_actor_label TEXT NOT NULL DEFAULT '',
-    last_tool TEXT NOT NULL DEFAULT ''
+HOST_DB_NAME = host_state.HOST_DB_NAME
+HOST_APP_STATE_SCHEMA = host_state.HOST_APP_STATE_SCHEMA
+DENIED_NAMES = set(safe_fs.DENIED_SEGMENTS)
+
+_PRIVATE_TABLES_SQL = (
+    """
+    CREATE TABLE IF NOT EXISTS parts (
+        part_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        template TEXT NOT NULL,
+        params TEXT NOT NULL,
+        script TEXT NOT NULL,
+        script_sha256 TEXT NOT NULL,
+        revision INTEGER NOT NULL CHECK (revision > 0)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sketches (
+        sketch_id TEXT PRIMARY KEY,
+        part_id TEXT,
+        name TEXT NOT NULL,
+        plane TEXT NOT NULL DEFAULT 'XY',
+        offset_mm REAL NOT NULL DEFAULT 0.0,
+        entities_json TEXT NOT NULL DEFAULT '[]',
+        constraints_json TEXT NOT NULL DEFAULT '[]',
+        solved_json TEXT,
+        revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS feature_trees (
+        part_id TEXT PRIMARY KEY,
+        features_json TEXT NOT NULL DEFAULT '[]',
+        rollback_index INTEGER,
+        revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS assemblies (
+        assembly_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        components_json TEXT NOT NULL DEFAULT '[]',
+        mates_json TEXT NOT NULL DEFAULT '[]',
+        explode_factor REAL NOT NULL DEFAULT 0.0,
+        revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0),
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS artifacts (
+        artifact_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        receipt_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
 )
-"""
-DENIED_NAMES = {
-    ".git", ".aws", ".ssh", ".gnupg", ".codex", ".agents", ".recovery",
-    "secret", "secrets", "credential", "credentials", "tokens", "private",
-}
 
 
 class CadError(Exception):
@@ -36,6 +79,10 @@ class CadError(Exception):
         self.status = status
         self.code = code
         self.details = details
+
+
+def now_iso():
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def paths_equal(left, right):
@@ -68,10 +115,13 @@ def clean_path(value):
     if ":" in colon_check:
         raise CadError(403, "path_forbidden", "Use a local path under an allowed root.")
     raw_lower = raw.lower()
-    if raw_lower == "/mnt/c" or raw_lower.startswith("/mnt/c/"):
+    if raw_lower in ("/mnt/c", "/cygdrive/c") or raw_lower.startswith(("/mnt/c/", "/cygdrive/c/")):
         raise CadError(403, "path_forbidden", "Use a local path under an allowed root.")
     path = Path(raw)
-    if tuple(part.lower() for part in path.parts[:3]) == ("/", "mnt", "c"):
+    if len(path.parts) >= 3 and tuple(part.lower() for part in path.parts[:3]) in (
+        ("/", "mnt", "c"),
+        ("/", "cygdrive", "c"),
+    ):
         raise CadError(403, "path_forbidden", "Use a local path under an allowed root.")
     start_index = 1 if (path.drive or path.root) else 0
     for segment in path.parts[start_index:]:
@@ -91,14 +141,20 @@ def absolute_path(value):
 
 def database_path(value):
     path = absolute_path(value)
-    if path.name != DB_NAME or not paths_equal(path.resolve(), path) or path.is_symlink():
+    if path.name != DB_NAME or not paths_equal(path.resolve(), path) or safe_fs.is_symlink_or_reparse(path):
         raise CadError(403, "path_forbidden", "The database must use the app's local SQLite file.")
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        candidate = path.with_name(path.name + suffix)
-        if candidate.is_symlink() or (candidate.exists() and
-                                      (not candidate.is_file() or candidate.stat().st_nlink != 1)):
-            raise CadError(403, "path_forbidden", "The SQLite path or a sidecar is unsafe.")
+    try:
+        safe_fs.validate_sqlite_path_and_sidecars(path)
+    except (safe_fs.UnsafePathError, ValueError) as exc:
+        raise CadError(403, "path_forbidden", f"The SQLite path or a sidecar is unsafe: {exc}") from exc
     return path
+
+
+def _has_table(connection, table_name):
+    return connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone() is not None
 
 
 @contextmanager
@@ -109,29 +165,22 @@ def database(path, *, write=False):
         return
     if write:
         path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path.as_uri() + ("?mode=rwc" if write else "?mode=ro"),
-                                 uri=True, timeout=30.0)
+        connection, created_by_us = host_state.open_sqlite_atomic(path, timeout=30.0)
+    else:
+        created_by_us = False
+        connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=30.0)
     try:
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout = 30000")
         if write:
-            connection.execute("PRAGMA journal_mode = WAL")
-            connection.execute("PRAGMA synchronous = NORMAL")
+            # P0/M01: Atomically set WAL ONLY on brand-new private databases created by O_CREAT|O_EXCL.
+            if created_by_us:
+                connection.execute("PRAGMA journal_mode = WAL")
+                connection.execute("PRAGMA synchronous = NORMAL")
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute("""
-                CREATE TABLE IF NOT EXISTS parts (
-                    part_id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    template TEXT NOT NULL,
-                    params TEXT NOT NULL,
-                    script TEXT NOT NULL,
-                    script_sha256 TEXT NOT NULL,
-                    revision INTEGER NOT NULL CHECK (revision > 0)
-                )
-            """)
-        if not write and not connection.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'parts'"
-        ).fetchone():
+            for stmt in _PRIVATE_TABLES_SQL:
+                connection.execute(stmt)
+        if not write and not _has_table(connection, "parts"):
             yield None
             return
         yield connection
@@ -181,102 +230,233 @@ def update(connection, part):
                         part["revision"], part["part_id"]))
 
 
-def _host_db_path(context, fallback_data_dir=None):
-    ctx = context if isinstance(context, dict) else {}
-    configured = ctx.get("db_path")
-    if isinstance(configured, (str, Path)) and str(configured).strip():
-        return absolute_path(configured)
-    if fallback_data_dir is not None:
-        return absolute_path(fallback_data_dir) / HOST_DB_NAME
-    return None
+# --- Sketches persistence ---
+
+def _as_sketch(row):
+    return {
+        "sketch_id": row["sketch_id"],
+        "part_id": row["part_id"],
+        "name": row["name"],
+        "plane": row["plane"],
+        "offset_mm": float(row["offset_mm"]),
+        "entities": json.loads(row["entities_json"]),
+        "constraints": json.loads(row["constraints_json"]),
+        "solved": json.loads(row["solved_json"]) if row["solved_json"] else None,
+        "revision": int(row["revision"]),
+        "updated_at": row["updated_at"],
+    }
+
+
+def get_sketch(connection, sketch_id):
+    if connection is None or not _has_table(connection, "sketches"):
+        raise CadError(404, "sketch_not_found", "The sketch does not exist.")
+    row = connection.execute("SELECT * FROM sketches WHERE sketch_id = ?", (sketch_id,)).fetchone()
+    if row is None:
+        raise CadError(404, "sketch_not_found", "The sketch does not exist.")
+    return _as_sketch(row)
+
+
+def list_sketches(connection, *, part_id=None, limit=50):
+    if connection is None or not _has_table(connection, "sketches"):
+        return []
+    if part_id:
+        rows = connection.execute(
+            "SELECT * FROM sketches WHERE part_id = ? ORDER BY sketch_id LIMIT ?",
+            (part_id, int(limit)),
+        ).fetchall()
+    else:
+        rows = connection.execute(
+            "SELECT * FROM sketches ORDER BY sketch_id LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    return [_as_sketch(r) for r in rows]
+
+
+def save_sketch(connection, sketch):
+    connection.execute(
+        """
+        INSERT INTO sketches (
+            sketch_id, part_id, name, plane, offset_mm,
+            entities_json, constraints_json, solved_json, revision, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(sketch_id) DO UPDATE SET
+            part_id=excluded.part_id,
+            name=excluded.name,
+            plane=excluded.plane,
+            offset_mm=excluded.offset_mm,
+            entities_json=excluded.entities_json,
+            constraints_json=excluded.constraints_json,
+            solved_json=excluded.solved_json,
+            revision=excluded.revision,
+            updated_at=excluded.updated_at
+        """,
+        (
+            sketch["sketch_id"],
+            sketch.get("part_id"),
+            sketch["name"],
+            sketch.get("plane", "XY"),
+            float(sketch.get("offset_mm", 0.0)),
+            json.dumps(sketch.get("entities", [])),
+            json.dumps(sketch.get("constraints", [])),
+            json.dumps(sketch["solved"]) if sketch.get("solved") is not None else None,
+            int(sketch["revision"]),
+            sketch.get("updated_at") or now_iso(),
+        ),
+    )
+
+
+def delete_sketch(connection, sketch_id):
+    cur = connection.execute("DELETE FROM sketches WHERE sketch_id = ?", (sketch_id,))
+    return cur.rowcount > 0
+
+
+# --- Feature tree persistence ---
+
+def get_feature_tree(connection, part_id):
+    if connection is None or not _has_table(connection, "feature_trees"):
+        return None
+    row = connection.execute("SELECT * FROM feature_trees WHERE part_id = ?", (part_id,)).fetchone()
+    if row is None:
+        return None
+    return {
+        "part_id": row["part_id"],
+        "features": json.loads(row["features_json"]),
+        "rollback_index": row["rollback_index"],
+        "revision": int(row["revision"]),
+        "updated_at": row["updated_at"],
+    }
+
+
+def list_feature_trees_referencing_sketch(connection, sketch_id):
+    """Find all persisted feature trees whose feature params reference sketch_id (H02)."""
+    if connection is None or not _has_table(connection, "feature_trees"):
+        return []
+    rows = connection.execute("SELECT part_id, features_json, rollback_index, revision, updated_at FROM feature_trees").fetchall()
+    matched = []
+    for row in rows:
+        feats = json.loads(row["features_json"])
+        if any(isinstance(f.get("params"), dict) and f["params"].get("sketch_id") == sketch_id for f in feats):
+            matched.append({
+                "part_id": row["part_id"],
+                "features": feats,
+                "rollback_index": row["rollback_index"],
+                "revision": int(row["revision"]),
+                "updated_at": row["updated_at"],
+            })
+    return matched
+
+
+def save_feature_tree(connection, tree):
+    connection.execute(
+        """
+        INSERT INTO feature_trees (part_id, features_json, rollback_index, revision, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(part_id) DO UPDATE SET
+            features_json=excluded.features_json,
+            rollback_index=excluded.rollback_index,
+            revision=excluded.revision,
+            updated_at=excluded.updated_at
+        """,
+        (
+            tree["part_id"],
+            json.dumps(tree.get("features", [])),
+            tree.get("rollback_index"),
+            int(tree["revision"]),
+            tree.get("updated_at") or now_iso(),
+        ),
+    )
+
+
+# --- Assemblies persistence ---
+
+def _as_assembly(row):
+    return {
+        "assembly_id": row["assembly_id"],
+        "name": row["name"],
+        "components": json.loads(row["components_json"]),
+        "mates": json.loads(row["mates_json"]),
+        "explode_factor": float(row["explode_factor"]),
+        "revision": int(row["revision"]),
+        "updated_at": row["updated_at"],
+    }
+
+
+def get_assembly(connection, assembly_id):
+    if connection is None or not _has_table(connection, "assemblies"):
+        raise CadError(404, "assembly_not_found", "The CAD assembly does not exist.")
+    row = connection.execute("SELECT * FROM assemblies WHERE assembly_id = ?", (assembly_id,)).fetchone()
+    if row is None:
+        raise CadError(404, "assembly_not_found", "The CAD assembly does not exist.")
+    return _as_assembly(row)
+
+
+def list_assemblies(connection, *, limit=50):
+    if connection is None or not _has_table(connection, "assemblies"):
+        return []
+    rows = connection.execute(
+        "SELECT * FROM assemblies ORDER BY assembly_id LIMIT ?",
+        (int(limit),),
+    ).fetchall()
+    return [_as_assembly(r) for r in rows]
+
+
+def save_assembly(connection, assembly):
+    connection.execute(
+        """
+        INSERT INTO assemblies (
+            assembly_id, name, components_json, mates_json, explode_factor, revision, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(assembly_id) DO UPDATE SET
+            name=excluded.name,
+            components_json=excluded.components_json,
+            mates_json=excluded.mates_json,
+            explode_factor=excluded.explode_factor,
+            revision=excluded.revision,
+            updated_at=excluded.updated_at
+        """,
+        (
+            assembly["assembly_id"],
+            assembly["name"],
+            json.dumps(assembly.get("components", [])),
+            json.dumps(assembly.get("mates", [])),
+            float(assembly.get("explode_factor", 0.0)),
+            int(assembly["revision"]),
+            assembly.get("updated_at") or now_iso(),
+        ),
+    )
+
+
+def delete_assembly(connection, assembly_id):
+    cur = connection.execute("DELETE FROM assemblies WHERE assembly_id = ?", (assembly_id,))
+    return cur.rowcount > 0
+
+
+# --- Artifact Exchange v1 receipts ---
+
+def record_artifact(connection, receipt):
+    connection.execute(
+        """
+        INSERT INTO artifacts (artifact_id, kind, receipt_json, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(artifact_id) DO UPDATE SET
+            kind=excluded.kind,
+            receipt_json=excluded.receipt_json
+        """,
+        (
+            receipt["artifact_id"],
+            receipt["kind"],
+            json.dumps(receipt),
+            now_iso(),
+        ),
+    )
 
 
 def bump_host_state(context, *, fallback_data_dir=None):
-    """Bump app_state.state_revision in Agent Rocko's host-polled data/app.sqlite3.
+    """Bump app_state.state_revision in Agent Rocko's host-polled SQLite database.
 
-    Creates a host-compatible app_state table if absent and updates only
-    state_revision and updated_at_ns on existing rows so host columns
-    (state_json, last_actor_*, last_tool) are never clobbered.
+    Preserves existing host journal_mode (DELETE/WAL) and all host-owned/custom columns.
     """
-    db_file = _host_db_path(context, fallback_data_dir=fallback_data_dir)
-    if db_file is None:
-        return None
-    if db_file.name != HOST_DB_NAME:
-        raise CadError(403, "path_forbidden", "The host database must be app.sqlite3.")
-    parent = db_file.parent
-    if parent.is_symlink():
-        raise CadError(403, "path_forbidden", "Host database directory must not be a symlink.")
-    parent.mkdir(parents=True, exist_ok=True)
-    if parent.is_symlink() or not parent.is_dir() or not paths_equal(parent.resolve(), parent):
-        raise CadError(403, "path_forbidden", "Host database directory must be a real directory.")
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        candidate = db_file.with_name(db_file.name + suffix)
-        if candidate.is_symlink():
-            raise CadError(403, "path_forbidden", "The host SQLite path or a sidecar is unsafe.")
-        if candidate.exists():
-            info = candidate.lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise CadError(403, "path_forbidden", "The host SQLite path or a sidecar is unsafe.")
-    if os.name != "nt" and not db_file.exists():
-        flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(db_file, flags, 0o600)
-        os.close(fd)
-    now_ns = time.time_ns()
-    connection = sqlite3.connect(db_file.as_uri() + "?mode=rwc", uri=True, timeout=30.0)
     try:
-        connection.execute("PRAGMA busy_timeout = 30000")
-        connection.execute("PRAGMA journal_mode = WAL")
-        connection.execute("PRAGMA synchronous = NORMAL")
-        connection.execute("BEGIN IMMEDIATE")
-        has_table = connection.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'app_state'"
-        ).fetchone()
-        if has_table is None:
-            connection.execute(HOST_APP_STATE_SCHEMA)
-            connection.execute(
-                "INSERT INTO app_state (id, state_json, state_revision, updated_at_ns, "
-                "last_actor_kind, last_actor_id, last_actor_label, last_tool) "
-                "VALUES (1, '{}', 1, ?, '', '', '', '')",
-                (now_ns,),
-            )
-            rev = 1
-        else:
-            cols = {row[1] for row in connection.execute("PRAGMA table_info(app_state)").fetchall()}
-            if "state_revision" not in cols:
-                connection.execute(
-                    "ALTER TABLE app_state ADD COLUMN state_revision INTEGER NOT NULL DEFAULT 0"
-                )
-                cols.add("state_revision")
-            if "updated_at_ns" not in cols:
-                connection.execute(
-                    "ALTER TABLE app_state ADD COLUMN updated_at_ns INTEGER NOT NULL DEFAULT 0"
-                )
-                cols.add("updated_at_ns")
-            row = connection.execute("SELECT state_revision FROM app_state WHERE id = 1").fetchone()
-            if row is None:
-                insert_cols = ["id", "state_revision", "updated_at_ns"]
-                insert_vals = [1, 1, now_ns]
-                if "state_json" in cols:
-                    insert_cols.append("state_json")
-                    insert_vals.append("{}")
-                for col_name in ("last_actor_kind", "last_actor_id", "last_actor_label", "last_tool"):
-                    if col_name in cols:
-                        insert_cols.append(col_name)
-                        insert_vals.append("")
-                placeholders = ", ".join("?" for _ in insert_cols)
-                connection.execute(
-                    f"INSERT INTO app_state ({', '.join(insert_cols)}) VALUES ({placeholders})",
-                    insert_vals,
-                )
-                rev = 1
-            else:
-                connection.execute(
-                    "UPDATE app_state SET state_revision = state_revision + 1, updated_at_ns = ? WHERE id = 1",
-                    (now_ns,),
-                )
-                updated = connection.execute("SELECT state_revision FROM app_state WHERE id = 1").fetchone()
-                rev = int(updated[0]) if updated else 1
-        connection.commit()
-        return rev
-    finally:
-        connection.close()
+        return host_state.bump_host_revision(context, fallback_data_dir=fallback_data_dir)
+    except (safe_fs.UnsafePathError, ValueError) as exc:
+        raise CadError(403, "path_forbidden", str(exc)) from exc

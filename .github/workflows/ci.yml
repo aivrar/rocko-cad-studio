@@ -7,9 +7,11 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.13", "3.14"]
     steps:
       - uses: actions/checkout@v4
@@ -27,17 +29,22 @@ jobs:
         run: python -W error::ResourceWarning -m unittest discover -s tests -v
       - name: Run Node UI and contract tests
         run: node --test tests/ui.test.mjs
-      - name: Verify manifest JSON and UI hygiene
+      - name: Verify manifest JSON, pack catalog, and UI hygiene
+        shell: python
         run: |
-          python -c "
           import json
           from pathlib import Path
-          m = json.loads(Path('rocko-app.json').read_text(encoding='utf-8'))
-          assert m['app_id'] == 'rocko-cad-studio' and len(m['tools']) == 16
-          for f in Path('ui').glob('*'):
+
+          raw = Path("rocko-app.json").read_bytes()
+          assert len(raw) <= 60000, f"Manifest exceeds 60 KB budget: {len(raw)}"
+          m = json.loads(raw.decode("utf-8"))
+          assert m["app_id"] == "rocko-cad-studio" and m["version"] == "0.5.0" and len(m["tools"]) == 23
+          assert m["python"]["requirements"] == [] and m["resources"]["gpu"] is False
+          packs = json.loads(Path("rocko-packs.json").read_text(encoding="utf-8"))
+          assert packs["host_app_id"] == "rocko-cad-studio" and len(packs["packs"]) == 7
+          for f in Path("ui").glob("*"):
               if f.is_file():
-                  txt = f.read_text(encoding='utf-8')
-                  for bad in ('innerHTML', 'eval(', 'new Function', 'fetch(', 'http://', 'https://'):
-                      assert bad not in txt, f'{f.name} contains {bad}'
-          print('CI_CONTRACT_OK')
-          "
+                  txt = f.read_text(encoding="utf-8")
+                  for bad in ("innerHTML", "eval(", "new Function", "fetch(", "http://", "https://"):
+                      assert bad not in txt, f"{f.name} contains {bad}"
+          print(f"CI_CONTRACT_OK ({len(raw)} B, 23 tools, 7 packs)")

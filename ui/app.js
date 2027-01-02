@@ -39,7 +39,67 @@ export const TOOL_NAMES = Object.freeze([
   'backend_remove',
   'preflight',
   'runtime_status',
+  'sketch_manage',
+  'constraint_solve',
+  'feature_edit',
+  'assembly_manage',
+  'drawing_export',
+  'slice_execute',
+  'gcode_inspect',
 ]);
+
+const DEFAULT_PACKS_CATALOG = Object.freeze([
+  { pack_id: 'cadquery', name: 'CadQuery B-Rep', license: 'Apache-2.0', license_badge: 'Apache', storage_subpath: 'runtime/cadquery', available: false },
+  { pack_id: 'openscad', name: 'OpenSCAD CSG', license: 'GPL-2.0-or-later', license_badge: 'GPL', storage_subpath: 'runtime/openscad', available: false },
+  { pack_id: 'freecad', name: 'FreeCAD Headless', license: 'LGPL-2.1', license_badge: 'LGPL', storage_subpath: 'runtime/freecad', available: false },
+  { pack_id: 'ocp', name: 'OpenCascade OCP', license: 'Apache-2.0', license_badge: 'Apache', storage_subpath: 'runtime/ocp', available: false },
+  { pack_id: 'ezdxf', name: 'ezdxf Drawings', license: 'MIT', license_badge: 'MIT', storage_subpath: 'runtime/ezdxf', available: false },
+  { pack_id: 'orcaslicer', name: 'OrcaSlicer CLI', license: 'AGPL-3.0', license_badge: 'AGPL', storage_subpath: 'runtime/orcaslicer', available: false },
+  { pack_id: 'prusaslicer', name: 'PrusaSlicer CLI', license: 'AGPL-3.0', license_badge: 'AGPL', storage_subpath: 'runtime/prusaslicer', available: false },
+]);
+
+const SKETCH_FIXTURES = Object.freeze({
+  rect_hole: {
+    name: 'Dimensioned Plate + Center Hole',
+    entities: [
+      { id: 'plate', type: 'rectangle', x: 2, y: -3, width: 65, height: 42 },
+      { id: 'hole', type: 'circle', cx: 20, cy: 15, radius: 4 },
+    ],
+    constraints: [
+      { id: 'c_anchor', type: 'fixed', entities: ['plate.p0'], x: 0, y: 0 },
+      { id: 'c_w', type: 'distance', entities: ['plate'], dimension: 'width', value: 80 },
+      { id: 'c_h', type: 'distance', entities: ['plate'], dimension: 'height', value: 50 },
+      { id: 'c_hole_d', type: 'diameter', entities: ['hole'], value: 12 },
+      { id: 'c_center', type: 'coincident', entities: ['hole.center', 'plate.center'] },
+    ],
+  },
+  conflict_demo: {
+    name: 'Conflicting Width Fixture',
+    entities: [
+      { id: 'plate', type: 'rectangle', x: 0, y: 0, width: 50, height: 30 },
+    ],
+    constraints: [
+      { id: 'c_anchor', type: 'fixed', entities: ['plate.p0'], x: 0, y: 0 },
+      { id: 'c_w1', type: 'distance', entities: ['plate'], dimension: 'width', value: 60 },
+      { id: 'c_w2', type: 'distance', entities: ['plate'], dimension: 'width', value: 90 },
+      { id: 'c_h', type: 'distance', entities: ['plate'], dimension: 'height', value: 40 },
+    ],
+  },
+  slot_flange: {
+    name: 'Symmetric Mounting Slot',
+    entities: [
+      { id: 'p_left', type: 'point', x: -12, y: 2 },
+      { id: 'p_right', type: 'point', x: 18, y: -1 },
+      { id: 'slot1', type: 'slot', x1: -10, y1: 0, x2: 10, y2: 0, width: 6 },
+    ],
+    constraints: [
+      { id: 'c_sym', type: 'symmetric', entities: ['p_left', 'p_right'], axis: 'y', axis_value: 0 },
+      { id: 'c_span', type: 'distance', entities: ['p_left', 'p_right'], value: 40 },
+      { id: 'c_s1', type: 'coincident', entities: ['slot1.p1', 'p_left'] },
+      { id: 'c_s2', type: 'coincident', entities: ['slot1.p2', 'p_right'] },
+    ],
+  },
+});
 
 const BOM_MATERIAL_PRESETS = Object.freeze([
   { material: 'PLA', process: 'FDM', density: 1.24, costKg: 22.0, speed: 1.0, waste: 1.05 },
@@ -646,7 +706,7 @@ export function normalizePrintabilityPayload(res, localMetrics, params, template
 
 export function normalizeRuntimePayload(res, prevInfo = null) {
   const src = isPlainObject(res) ? res : {};
-  const version = String(src.version || src.app_version || prevInfo?.version || '0.3.6');
+  const version = String(src.version || src.app_version || prevInfo?.version || '0.5.0');
   const units = String(src.units || prevInfo?.units || 'mm');
 
   let dbLabel = prevInfo?.dbLabel || 'cad_studio.sqlite3 (ok)';
@@ -729,7 +789,11 @@ export function normalizeRuntimePayload(res, prevInfo = null) {
       ? src.export_dir
       : (typeof src.output_dir === 'string' ? src.output_dir : (prevInfo?.exportDir || null));
 
-  return { version, units, dbLabel, backends, engines, exportDir };
+  const packs = Array.isArray(src.packs) && src.packs.length > 0
+    ? src.packs
+    : (Array.isArray(prevInfo?.packs) && prevInfo.packs.length > 0 ? prevInfo.packs : DEFAULT_PACKS_CATALOG.map((p) => ({ ...p })));
+
+  return { version, units, dbLabel, backends, engines, packs, exportDir };
 }
 
 function validateSafeOutputPath(dirText) {
@@ -794,6 +858,8 @@ export function createCadStudioApp(doc = document, win = window) {
     btnParamApply: doc.getElementById('btn-param-apply'),
 
     featureCountBadge: doc.getElementById('feature-count-badge'),
+    featureRollbackSlider: doc.getElementById('feature-rollback-slider'),
+    featureRollbackLabel: doc.getElementById('feature-rollback-label'),
     featureTreeList: doc.getElementById('feature-tree-list'),
     featureAddType: doc.getElementById('feature-add-type'),
     featureAddOp: doc.getElementById('feature-add-op'),
@@ -806,7 +872,48 @@ export function createCadStudioApp(doc = document, win = window) {
     btnToggleGrid: doc.getElementById('btn-toggle-grid'),
     btnToggleDims: doc.getElementById('btn-toggle-dims'),
     btnToggleBed: doc.getElementById('btn-toggle-bed'),
+    btnToggleSection: doc.getElementById('btn-toggle-section'),
+    btnToggleCaliper: doc.getElementById('btn-toggle-caliper'),
+    viewportInspectBar: doc.getElementById('viewport-inspect-bar'),
+    sectionPlaneSlider: doc.getElementById('section-plane-slider'),
+    sectionPlaneLabel: doc.getElementById('section-plane-label'),
+    caliperReadout: doc.getElementById('caliper-readout'),
     canvas: doc.getElementById('cad-viewport-canvas'),
+
+    sketchStatusPill: doc.getElementById('sketch-status-pill'),
+    sketchDofBadge: doc.getElementById('sketch-dof-badge'),
+    sketchPresetSelect: doc.getElementById('sketch-preset-select'),
+    btnSketchLoadPreset: doc.getElementById('btn-sketch-load-preset'),
+    btnSketchSave: doc.getElementById('btn-sketch-save'),
+    btnConstraintSolve: doc.getElementById('btn-constraint-solve'),
+    sketchCanvas: doc.getElementById('sketch-canvas'),
+    sketchSummaryBox: doc.getElementById('sketch-summary-box'),
+    sketchDiagnosticsList: doc.getElementById('sketch-diagnostics-list'),
+
+    asmInterferenceBadge: doc.getElementById('asm-interference-badge'),
+    btnAsmCreate: doc.getElementById('btn-asm-create'),
+    btnAsmAddPart: doc.getElementById('btn-asm-add-part'),
+    btnAsmCheck: doc.getElementById('btn-asm-check'),
+    asmExplodeSlider: doc.getElementById('asm-explode-slider'),
+    asmExplodeLabel: doc.getElementById('asm-explode-label'),
+    asmComponentsList: doc.getElementById('asm-components-list'),
+
+    drawingScaleBadge: doc.getElementById('drawing-scale-badge'),
+    drawingProjection: doc.getElementById('drawing-projection'),
+    drawingFormat: doc.getElementById('drawing-format'),
+    btnDrawingExport: doc.getElementById('btn-drawing-export'),
+    drawingCanvas: doc.getElementById('drawing-canvas'),
+    drawingReceiptBox: doc.getElementById('drawing-receipt-box'),
+
+    gcodeLayersBadge: doc.getElementById('gcode-layers-badge'),
+    sliceProfile: doc.getElementById('slice-profile'),
+    sliceBackend: doc.getElementById('slice-backend'),
+    btnSliceExecute: doc.getElementById('btn-slice-execute'),
+    gcodeLayerCanvas: doc.getElementById('gcode-layer-canvas'),
+    gcodeLayerSlider: doc.getElementById('gcode-layer-slider'),
+    gcodeLayerLabel: doc.getElementById('gcode-layer-label'),
+    gcodeStatsBox: doc.getElementById('gcode-stats-box'),
+    packsReadinessList: doc.getElementById('packs-readiness-list'),
 
     hudVertices: doc.getElementById('hud-vertices'),
     hudFaces: doc.getElementById('hud-faces'),
@@ -902,7 +1009,22 @@ export function createCadStudioApp(doc = document, win = window) {
     workingParams: { ...initialPreset.params },
     paramsCustomizedForCreate: false,
     features: initialPreset.features.map((f) => ({ ...f })),
+    parametricFeatures: [],
+    rollbackIndex: null,
+    partLoadSeq: 0,
     selectedFeatureId: null,
+    activeProTab: 'script',
+    sketchId: null,
+    sketchFixture: {
+      name: SKETCH_FIXTURES.rect_hole.name,
+      entities: SKETCH_FIXTURES.rect_hole.entities.map((e) => ({ ...e })),
+      constraints: SKETCH_FIXTURES.rect_hole.constraints.map((c) => ({ ...c, entities: [...c.entities] })),
+    },
+    lastSolve: null,
+    assemblyId: null,
+    assemblyData: null,
+    lastSlicePath: null,
+    lastGcodeInspection: null,
     savedScript: initialScript,
     expectedSha256: sha256Hex(initialScript),
     activeMesh: null,
@@ -929,6 +1051,13 @@ export function createCadStudioApp(doc = document, win = window) {
     showDimensions: true,
     showBed: false,
     onInteraction: () => syncViewportToolbarState(),
+    onCaliperChange: (measurement) => {
+      if (dom.caliperReadout) {
+        dom.caliperReadout.textContent = measurement
+          ? `Caliper: ${measurement.distance_mm.toFixed(2)} mm (dX ${measurement.dx}, dY ${measurement.dy}, dZ ${measurement.dz})`
+          : 'Caliper: click 2 vertices';
+      }
+    },
   });
 
   function pushActivity(action, detail) {
@@ -1181,8 +1310,77 @@ export function createCadStudioApp(doc = document, win = window) {
 
   function renderFeatureTree() {
     if (!dom.featureTreeList) return;
+    const usingDag = state.parametricFeatures.length > 0;
+    const dagList = usingDag ? state.parametricFeatures : state.features;
     if (dom.featureCountBadge) {
-      dom.featureCountBadge.textContent = `${state.features.length} ${state.features.length === 1 ? 'node' : 'nodes'}`;
+      dom.featureCountBadge.textContent = `${dagList.length} ${dagList.length === 1 ? 'node' : 'nodes'}`;
+    }
+    if (dom.featureRollbackSlider) {
+      const maxIdx = Math.max(0, dagList.length - 1);
+      dom.featureRollbackSlider.min = '-1';
+      dom.featureRollbackSlider.max = String(maxIdx);
+      const sliderVal = state.rollbackIndex === null ? maxIdx : Math.max(-1, Math.min(state.rollbackIndex, maxIdx));
+      dom.featureRollbackSlider.value = String(sliderVal);
+      if (dom.featureRollbackLabel) {
+        dom.featureRollbackLabel.textContent =
+          state.rollbackIndex === null
+            ? 'Rollback: End'
+            : (sliderVal < 0 ? 'Rollback: Empty (-1)' : `Rollback: #${sliderVal + 1} / ${dagList.length}`);
+      }
+    }
+
+    if (usingDag) {
+      const dagRows = state.parametricFeatures.map((feat) => {
+        const fid = feat.feature_id || feat.id;
+        const fState = String(feat.state || 'active');
+        const isSuppressed = fState === 'suppressed';
+        const isRolled = fState === 'rolled_back';
+        const pillCls = fState === 'active'
+          ? (/cut|shell/i.test(feat.type) ? 'pill pill-warn' : 'pill pill-accent')
+          : 'pill pill-mono';
+        const pillLabel = isRolled ? 'ROLLED BACK' : (isSuppressed ? 'SUPPRESSED' : (fState === 'suppressed_by_dependency' ? 'DEP-SUPP' : String(feat.type || 'feat').toUpperCase()));
+        return el('div', { className: 'feature-item', role: 'listitem' }, [
+          el('div', { className: 'feature-item-main' }, [
+            el('span', { className: 'feature-item-title', text: feat.name || fid }),
+            el('span', { className: 'feature-item-meta', text: `${feat.type} · ${fid} · ${fState}` }),
+          ]),
+          el('div', { className: 'control-inline' }, [
+            el('span', { className: pillCls, text: pillLabel }),
+            !isStandalonePreview() && state.partId
+              ? el('button', {
+                  type: 'button',
+                  className: 'btn btn-xs btn-ghost',
+                  title: isSuppressed ? 'Unsuppress feature' : 'Suppress feature',
+                  text: isSuppressed ? 'On' : 'Off',
+                  onClick: (ev) => {
+                    ev.stopPropagation();
+                    const reqSeq = state.partLoadSeq;
+                    const reqPid = state.partId;
+                    bridge.invoke('feature_edit', {
+                      part_id: reqPid,
+                      action: isSuppressed ? 'unsuppress' : 'suppress',
+                      feature_id: fid,
+                    }).then((res) => {
+                      if (reqSeq !== state.partLoadSeq || state.partId !== reqPid) return;
+                      if (Number.isInteger(res?.part_revision)) state.revision = res.part_revision;
+                      if (Array.isArray(res?.regeneration?.feature_states)) {
+                        state.parametricFeatures = res.regeneration.feature_states;
+                      }
+                      if (res?.regeneration?.mesh_stats) {
+                        state.meshStatsOverride = { ...state.meshStatsOverride, ...res.regeneration.mesh_stats };
+                      }
+                      updateHeaderBadges();
+                      renderFeatureTree();
+                      evaluateMesh();
+                    }).catch(() => {});
+                  },
+                })
+              : null,
+          ]),
+        ]);
+      });
+      replaceChildrenSafe(dom.featureTreeList, dagRows);
+      return;
     }
 
     const items = state.features.map((feat) => {
@@ -1581,6 +1779,25 @@ export function createCadStudioApp(doc = document, win = window) {
       });
       replaceChildrenSafe(dom.runtimeBackendsList, cards);
     }
+
+    if (dom.packsReadinessList) {
+      const packItems = (Array.isArray(info.packs) ? info.packs : DEFAULT_PACKS_CATALOG).map((pk) =>
+        el('div', { className: 'pack-row' }, [
+          el('div', { className: 'pack-row-main' }, [
+            el('span', { className: 'pack-row-name', text: pk.name || pk.pack_id }),
+            el('span', { className: 'pack-row-sub', text: `${pk.storage_subpath || `runtime/${pk.pack_id}`} · ${pk.license || ''}` }),
+          ]),
+          el('div', { className: 'pack-badges' }, [
+            el('span', { className: 'pill pill-mono', text: pk.license_badge || pk.license || 'opt' }),
+            el('span', {
+              className: pk.available ? 'pill pill-ok' : 'pill pill-muted',
+              text: pk.available ? 'Ready' : 'Optional',
+            }),
+          ]),
+        ])
+      );
+      replaceChildrenSafe(dom.packsReadinessList, packItems);
+    }
   }
 
   function renderExportReceipt(lines, isError = false) {
@@ -1594,7 +1811,8 @@ export function createCadStudioApp(doc = document, win = window) {
     replaceChildrenSafe(dom.exportReceiptBox, nodes);
   }
 
-  function applyNormalizedPart(norm, autoFit = true) {
+  function applyNormalizedPart(norm, autoFit = true, options = {}) {
+    const keepDirtyScript = Boolean(options.preserveDirtyScript) && isScriptDirty();
     if (norm.partId) state.partId = norm.partId;
     state.partName = norm.name;
     state.template = norm.template;
@@ -1606,6 +1824,8 @@ export function createCadStudioApp(doc = document, win = window) {
     state.workingParams = { ...norm.params };
     state.paramsCustomizedForCreate = false;
     state.features = norm.features;
+    state.parametricFeatures = Array.isArray(norm.parametricFeatures) ? norm.parametricFeatures : [];
+    state.rollbackIndex = norm.rollbackIndex !== undefined ? norm.rollbackIndex : null;
     state.savedScript = norm.script;
     state.expectedSha256 = norm.scriptSha256;
 
@@ -1621,12 +1841,14 @@ export function createCadStudioApp(doc = document, win = window) {
       norm.meshStats.volume_cm3 !== null;
     state.meshStatsOverride = hasServerMeshCounts ? norm.meshStats : null;
 
-    if (dom.cadqueryEditor) {
+    if (dom.cadqueryEditor && !keepDirtyScript) {
       dom.cadqueryEditor.value = norm.script;
     }
 
     showInlineAlert(dom.paramConflictBanner, null);
-    showInlineAlert(dom.scriptStatusBanner, null);
+    if (!keepDirtyScript) {
+      showInlineAlert(dom.scriptStatusBanner, null);
+    }
     updateHeaderBadges();
     renderPartSelect();
     renderTemplateSelect();
@@ -1658,6 +1880,23 @@ export function createCadStudioApp(doc = document, win = window) {
     if (dom.btnToggleBed) {
       dom.btnToggleBed.classList?.toggle('active', viewport.showBed);
       dom.btnToggleBed.setAttribute?.('aria-pressed', String(viewport.showBed));
+    }
+    if (dom.btnToggleSection) {
+      dom.btnToggleSection.classList?.toggle('active', viewport.sectionEnabled);
+      dom.btnToggleSection.setAttribute?.('aria-pressed', String(viewport.sectionEnabled));
+    }
+    if (dom.btnToggleCaliper) {
+      dom.btnToggleCaliper.classList?.toggle('active', viewport.caliperEnabled);
+      dom.btnToggleCaliper.setAttribute?.('aria-pressed', String(viewport.caliperEnabled));
+    }
+    if (dom.viewportInspectBar) {
+      const showInspect = viewport.sectionEnabled || viewport.caliperEnabled;
+      dom.viewportInspectBar.classList?.toggle('hidden', !showInspect);
+    }
+    if (dom.sectionPlaneLabel) {
+      const pct = Math.round(viewport.sectionRatio * 100);
+      const zMm = viewport.getSectionZMm();
+      dom.sectionPlaneLabel.textContent = `Section Z: ${pct}% (${zMm.toFixed(1)} mm)`;
     }
   }
 
@@ -1911,10 +2150,19 @@ export function createCadStudioApp(doc = document, win = window) {
       rebuildViewportGeometry(true);
       return;
     }
+    const seq = ++state.partLoadSeq;
     const autoFit = options.autoFit !== undefined ? Boolean(options.autoFit) : true;
     try {
       const res = await bridge.invoke('part_get', { part_id: targetId });
+      // H15: Discard stale asynchronous responses superseded by a newer selection
+      if (seq !== state.partLoadSeq) return;
       const norm = normalizePartPayload(res, state.template);
+      if (Array.isArray(res?.part?.parametric_features)) {
+        norm.parametricFeatures = res.part.parametric_features;
+      }
+      if (res?.part?.rollback_index !== undefined) {
+        norm.rollbackIndex = res.part.rollback_index;
+      }
       if (options.preserveIfDirty && shouldDeferLiveSync()) {
         state.pendingStateRefresh = true;
         state.pendingStatePartId = targetId;
@@ -1924,6 +2172,7 @@ export function createCadStudioApp(doc = document, win = window) {
       applyNormalizedPart(norm, autoFit);
       pushActivity('part_get', `Loaded "${norm.name}" (${norm.partId}) rev #${norm.revision}`);
     } catch (err) {
+      if (seq !== state.partLoadSeq) return;
       pushActivity('part_get', `Error (${err.status || err.code}): ${err.message}`);
       showGlobalBanner(`part_get failed: ${err.message}`, 'err');
     }
@@ -1965,7 +2214,7 @@ export function createCadStudioApp(doc = document, win = window) {
         ? { template, name, params: cleanParams }
         : { template, name };
       const res = await bridge.invoke('part_create', createArgs);
-
+      state.partLoadSeq += 1;
       const norm = normalizePartPayload(res, template);
       applyNormalizedPart(norm, true);
       pushActivity('part_create', `Created "${norm.name}" (${norm.partId || template}) rev #${norm.revision}`);
@@ -2000,6 +2249,7 @@ export function createCadStudioApp(doc = document, win = window) {
 
     const partId = await ensureActiveBackendPart();
     if (!partId) return;
+    const reqSeq = state.partLoadSeq;
 
     try {
       const res = await bridge.invoke('param_update', {
@@ -2007,13 +2257,20 @@ export function createCadStudioApp(doc = document, win = window) {
         params: cleanParams,
         expected_revision: state.revision,
       });
+      // H15: Reject stale parameter update response if selection changed in-flight
+      if (reqSeq !== state.partLoadSeq || state.partId !== partId) return;
 
       const norm = normalizePartPayload(res, state.template);
-      applyNormalizedPart(norm, false);
+      if (Array.isArray(res?.part?.parametric_features)) {
+        norm.parametricFeatures = res.part.parametric_features;
+      }
+      // H16: Preserve unsaved local script edits when applying parameter updates
+      applyNormalizedPart(norm, false, { preserveDirtyScript: true });
       pushActivity('param_update', `Saved mm parameters -> rev #${norm.revision}`);
       await checkPrintability(true);
       await estimateBom(true);
     } catch (err) {
+      if (reqSeq !== state.partLoadSeq || state.partId !== partId) return;
       if (err instanceof BridgeError && (err.status === 409 || err.isRevisionConflict)) {
         const latestHint = err.currentRevision !== null ? ` (server rev #${err.currentRevision})` : '';
         showInlineAlert(
@@ -2124,9 +2381,12 @@ export function createCadStudioApp(doc = document, win = window) {
 
     const partId = await ensureActiveBackendPart();
     if (!partId) return;
+    const reqSeq = state.partLoadSeq;
 
     try {
       const res = await bridge.invoke('mesh_evaluate', { part_id: partId });
+      // H15: Ignore stale mesh_evaluate response if user switched parts in-flight
+      if (reqSeq !== state.partLoadSeq || state.partId !== partId) return;
       const norm = normalizePartPayload(res, state.template);
       if (norm.backendGeometry) {
         state.activeMesh = { ...norm.backendGeometry, isBackend: true };
@@ -2136,16 +2396,14 @@ export function createCadStudioApp(doc = document, win = window) {
         viewport.setMesh(state.activeMesh, false);
       }
       state.meshStatsOverride = norm.meshStats;
-      if (Number.isInteger(res?.revision)) {
-        state.revision = res.revision;
-        updateHeaderBadges();
-      }
+      // H16: Never mutate state.revision from read-only mesh_evaluate without refreshing parameter baselines
       updateViewportHud();
       pushActivity(
         'mesh_evaluate',
         `Evaluated (${norm.meshStats.backend}): ${dom.hudFaces?.textContent || 0} tris, ${dom.hudVolume?.textContent || ''}`
       );
     } catch (err) {
+      if (reqSeq !== state.partLoadSeq || state.partId !== partId) return;
       pushActivity('mesh_evaluate', `Error (${err.status || err.code}): ${err.message}`);
       showGlobalBanner(`mesh_evaluate failed: ${err.message}`, 'err');
     }
@@ -2353,6 +2611,24 @@ export function createCadStudioApp(doc = document, win = window) {
       byteLen = utf8ByteLength(payload);
       fileName = `${slug}.stl`;
       mimeType = 'text/plain;charset=utf-8';
+    } else if (format === 'bom_csv') {
+      const report = computeLocalBom();
+      const rows = [
+        'material,process,unit_weight_g,total_weight_g,unit_cost_usd,total_cost_usd,layer_count,print_time',
+        ...(report.material_comparison || []).map((r) =>
+          [r.material, r.process, r.unit_weight_g, r.total_weight_g, r.unit_cost_usd, r.total_cost_usd, r.layer_count, r.print_time_formatted].join(',')
+        ),
+      ];
+      payload = `${rows.join('\n')}\n`;
+      byteLen = utf8ByteLength(payload);
+      fileName = `${slug}_bom.csv`;
+      mimeType = 'text/csv;charset=utf-8';
+    } else if (format === '3mf') {
+      renderExportReceipt([
+        '3MF packaging requires the backend export_mesh tool (connect to Agent Rocko host or select STL/OBJ/BOM CSV for local download).',
+      ], true);
+      pushActivity('local_download', '3MF requires backend export_mesh');
+      return;
     } else if (format === 'step') {
       const plan = {
         schema_version: 1,
@@ -2479,13 +2755,32 @@ export function createCadStudioApp(doc = document, win = window) {
     return Boolean(dom.cadqueryEditor && dom.cadqueryEditor.value !== state.savedScript);
   }
 
+  function isEditableControlFocused() {
+    if (!doc) return false;
+    // P0: Unfocused iframes/windows must NEVER permanently block background live sync.
+    if (typeof doc.hasFocus === 'function' && !doc.hasFocus()) {
+      return false;
+    }
+    const active = doc.activeElement;
+    if (!active || active === doc.body || active === doc.documentElement) {
+      return false;
+    }
+    if (active === dom.cadqueryEditor) return true;
+    if (
+      dom.paramSlidersList &&
+      typeof dom.paramSlidersList.contains === 'function' &&
+      dom.paramSlidersList.contains(active)
+    ) {
+      return true;
+    }
+    const tag = String(active.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(active.isContentEditable);
+  }
+
   function shouldDeferLiveSync() {
     if (viewport && viewport._drag) return true;
     if (state.activeParamDrag) return true;
-    if (doc && doc.activeElement && doc.activeElement === dom.cadqueryEditor) return true;
-    if (doc && doc.activeElement && dom.paramSlidersList && typeof dom.paramSlidersList.contains === 'function' && dom.paramSlidersList.contains(doc.activeElement)) {
-      return true;
-    }
+    if (isEditableControlFocused()) return true;
     if (isScriptDirty()) return true;
     if (hasUnsavedParams()) return true;
     return false;
@@ -2642,9 +2937,45 @@ export function createCadStudioApp(doc = document, win = window) {
     dom.btnFeatureAdd?.addEventListener('click', () => {
       const fType = dom.featureAddType ? dom.featureAddType.value : 'Box';
       const fOp = dom.featureAddOp ? dom.featureAddOp.value : 'Boolean Union';
-      const featId = `feat_user_${Date.now().toString(36).slice(-4)}`;
+      const featId = `feat_${Date.now().toString(36).slice(-5)}`;
       const baseH = readParam(state.workingParams, ['height', 'height_mm', 'thickness', 'thickness_mm'], 12);
       const isCut = /cut/i.test(fOp);
+      if (!isStandalonePreview() && state.partId) {
+        const reqSeq = state.partLoadSeq;
+        const reqPid = state.partId;
+        const dagType = fType === 'Enclosure' ? 'shell' : (isCut ? 'cut' : 'extrude');
+        const dagParams = dagType === 'shell'
+          ? { wall_thickness_mm: 2.0 }
+          : (fType === 'Cylinder'
+            ? { shape: 'cylinder', diameter_mm: 14.0, depth_mm: 6.0, origin_mm: [10.0, 10.0, isCut ? 0.0 : baseH] }
+            : { shape: 'box', width_mm: 14.0, length_mm: 14.0, depth_mm: 6.0, origin_mm: [4.0, 4.0, isCut ? 0.0 : baseH] });
+        bridge.invoke('feature_edit', {
+          part_id: reqPid,
+          action: 'add',
+          feature_id: featId,
+          name: `${fType} (${fOp.replace('Boolean ', '')})`,
+          type: dagType,
+          params: dagParams,
+        }).then((res) => {
+          if (reqSeq !== state.partLoadSeq || state.partId !== reqPid) return;
+          if (Number.isInteger(res?.part_revision)) state.revision = res.part_revision;
+          if (Array.isArray(res?.regeneration?.feature_states)) {
+            state.parametricFeatures = res.regeneration.feature_states;
+          }
+          if (res?.regeneration?.mesh_stats) {
+            state.meshStatsOverride = { ...state.meshStatsOverride, ...res.regeneration.mesh_stats };
+          }
+          updateHeaderBadges();
+          renderFeatureTree();
+          evaluateMesh();
+          pushActivity('feature_edit', `Persisted ${dagType} "${featId}" -> rev #${state.revision}`);
+        }).catch((err) => {
+          if (reqSeq !== state.partLoadSeq || state.partId !== reqPid) return;
+          showGlobalBanner(`feature_edit failed: ${err.message}`, 'err');
+          pushActivity('feature_edit', `Error: ${err.message}`);
+        });
+        return;
+      }
       const newFeat = {
         id: featId,
         type: fType,
@@ -2664,7 +2995,6 @@ export function createCadStudioApp(doc = document, win = window) {
       renderFeatureTree();
       rebuildViewportGeometry(false);
 
-      // Append AST-safe CadQuery operation matching selected primitive and boolean operation
       if (dom.cadqueryEditor) {
         const method = isCut ? 'cut' : 'fuse';
         let opLine;
@@ -2721,6 +3051,112 @@ export function createCadStudioApp(doc = document, win = window) {
       viewport.setOverlay('bed', !viewport.showBed);
       syncViewportToolbarState();
     });
+    dom.btnToggleSection?.addEventListener('click', () => {
+      viewport.setSectionPlane(!viewport.sectionEnabled, viewport.sectionRatio);
+      syncViewportToolbarState();
+    });
+    dom.btnToggleCaliper?.addEventListener('click', () => {
+      viewport.setOverlay('caliper', !viewport.caliperEnabled);
+      syncViewportToolbarState();
+    });
+    dom.sectionPlaneSlider?.addEventListener('input', () => {
+      const ratio = Number(dom.sectionPlaneSlider.value) / 100;
+      viewport.setSectionPlane(true, ratio);
+      syncViewportToolbarState();
+    });
+
+    // Pro Tab Deck switching
+    if (typeof doc.querySelectorAll === 'function') {
+      for (const tabBtn of doc.querySelectorAll('[data-pro-tab]')) {
+        tabBtn.addEventListener('click', () => {
+          const target = tabBtn.dataset.proTab;
+          state.activeProTab = target;
+          for (const b of doc.querySelectorAll('[data-pro-tab]')) {
+            const on = b.dataset.proTab === target;
+            b.classList.toggle('active', on);
+            b.setAttribute('aria-selected', String(on));
+          }
+          for (const panel of doc.querySelectorAll('[data-pro-panel]')) {
+            panel.classList.toggle('hidden', panel.dataset.proPanel !== target);
+          }
+          if (target === 'sketch') drawSketchPreview();
+          if (target === 'drawing') drawOrthographicPreview();
+          if (target === 'slicer') drawGcodeLayerPreview();
+        });
+      }
+    }
+
+    // Feature Tree Rollback slider (bound dynamically to persisted feature DAG, supports -1 empty rollback!)
+    dom.featureRollbackSlider?.addEventListener('input', () => {
+      const dagList = state.parametricFeatures.length > 0 ? state.parametricFeatures : state.features;
+      const maxIdx = Math.max(0, dagList.length - 1);
+      const val = Number.parseInt(dom.featureRollbackSlider.value, 10);
+      state.rollbackIndex = val >= maxIdx ? null : Math.max(-1, val);
+      if (dom.featureRollbackLabel) {
+        dom.featureRollbackLabel.textContent = state.rollbackIndex === null
+          ? 'Rollback: End'
+          : (state.rollbackIndex < 0 ? 'Rollback: Empty (-1)' : `Rollback: #${state.rollbackIndex + 1} / ${dagList.length}`);
+      }
+      if (!isStandalonePreview() && state.partId) {
+        const reqSeq = state.partLoadSeq;
+        const reqPid = state.partId;
+        const rbPayload = state.rollbackIndex === null
+          ? { part_id: reqPid, action: 'rollback', clear_rollback: true }
+          : { part_id: reqPid, action: 'rollback', rollback_index: state.rollbackIndex };
+        bridge.invoke('feature_edit', rbPayload).then((res) => {
+          if (reqSeq !== state.partLoadSeq || state.partId !== reqPid) return;
+          if (Number.isInteger(res?.part_revision)) state.revision = res.part_revision;
+          if (Array.isArray(res?.regeneration?.feature_states)) {
+            state.parametricFeatures = res.regeneration.feature_states;
+          }
+          if (res?.regeneration?.mesh_stats) {
+            state.meshStatsOverride = { ...state.meshStatsOverride, ...res.regeneration.mesh_stats };
+            updateViewportHud();
+          }
+          updateHeaderBadges();
+          renderFeatureTree();
+          pushActivity('feature_edit', `Rollback -> ${state.rollbackIndex === null ? 'End' : (state.rollbackIndex < 0 ? 'Empty (-1)' : `#${state.rollbackIndex + 1}`)}`);
+        }).catch(() => {});
+      }
+    });
+
+    // Sketch & Constraints bindings
+    dom.btnSketchLoadPreset?.addEventListener('click', () => {
+      const key = dom.sketchPresetSelect ? dom.sketchPresetSelect.value : 'rect_hole';
+      const fx = SKETCH_FIXTURES[key] || SKETCH_FIXTURES.rect_hole;
+      state.sketchFixture = {
+        name: fx.name,
+        entities: fx.entities.map((e) => ({ ...e })),
+        constraints: fx.constraints.map((c) => ({ ...c, entities: [...c.entities] })),
+      };
+      drawSketchPreview();
+      pushActivity('sketch_manage', `Loaded fixture "${fx.name}"`);
+    });
+    dom.btnSketchSave?.addEventListener('click', () => saveActiveSketch());
+    dom.btnConstraintSolve?.addEventListener('click', () => solveActiveSketch());
+
+    // Assembly bindings
+    dom.btnAsmCreate?.addEventListener('click', () => createAssembly());
+    dom.btnAsmAddPart?.addEventListener('click', () => addActivePartToAssembly());
+    dom.btnAsmCheck?.addEventListener('click', () => checkAssemblyInterference());
+    dom.asmExplodeSlider?.addEventListener('input', () => {
+      const pct = Number.parseInt(dom.asmExplodeSlider.value, 10) || 0;
+      if (dom.asmExplodeLabel) dom.asmExplodeLabel.textContent = `Explode: ${pct}%`;
+      if (state.assemblyId && !isStandalonePreview()) {
+        bridge.invoke('assembly_manage', {
+          action: 'explode',
+          assembly_id: state.assemblyId,
+          explode_factor: pct / 100.0,
+        }).then((res) => renderAssemblyState(res)).catch(() => {});
+      }
+    });
+
+    // 2D Orthographic Drawing export
+    dom.btnDrawingExport?.addEventListener('click', () => exportEngineeringDrawing());
+
+    // Slicer & Layer-by-Layer G-Code Preview
+    dom.btnSliceExecute?.addEventListener('click', () => executeSlice());
+    dom.gcodeLayerSlider?.addEventListener('input', () => inspectGcodeLayer());
 
     // CadQuery Script Editor bindings
     dom.cadqueryEditor?.addEventListener('input', () => updateScriptStatusBadges());
@@ -2791,6 +3227,424 @@ export function createCadStudioApp(doc = document, win = window) {
       state.activeParamDrag = false;
       maybeFlushDeferredStateSync();
     });
+    win?.addEventListener?.('blur', () => {
+      state.activeParamDrag = false;
+      maybeFlushDeferredStateSync();
+    });
+    doc?.addEventListener?.('focusout', () => {
+      setTimeout(() => maybeFlushDeferredStateSync(), 0);
+    });
+  }
+
+  function drawSketchPreview() {
+    const canvas = dom.sketchCanvas;
+    if (!canvas || typeof canvas.getContext !== 'function') return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const w = canvas.width || 320;
+    const h = canvas.height || 170;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = '#0d141d';
+    ctx.fillRect(0, 0, w, h);
+
+    const ents = state.sketchFixture?.entities || [];
+    if (!ents.length) return;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const e of ents) {
+      if (e.type === 'rectangle') {
+        minX = Math.min(minX, e.x); maxX = Math.max(maxX, e.x + e.width);
+        minY = Math.min(minY, e.y); maxY = Math.max(maxY, e.y + e.height);
+      } else if (e.type === 'circle' || e.type === 'arc') {
+        minX = Math.min(minX, e.cx - e.radius); maxX = Math.max(maxX, e.cx + e.radius);
+        minY = Math.min(minY, e.cy - e.radius); maxY = Math.max(maxY, e.cy + e.radius);
+      } else if (e.type === 'line' || e.type === 'slot') {
+        minX = Math.min(minX, e.x1, e.x2); maxX = Math.max(maxX, e.x1, e.x2);
+        minY = Math.min(minY, e.y1, e.y2); maxY = Math.max(maxY, e.y1, e.y2);
+      } else if (e.type === 'point') {
+        minX = Math.min(minX, e.x); maxX = Math.max(maxX, e.x);
+        minY = Math.min(minY, e.y); maxY = Math.max(maxY, e.y);
+      }
+    }
+    const spanX = Math.max(10, maxX - minX);
+    const spanY = Math.max(10, maxY - minY);
+    const scale = Math.min((w - 36) / spanX, (h - 32) / spanY);
+    const tx = (x) => 18 + (x - minX) * scale;
+    const ty = (y) => h - 16 - (y - minY) * scale;
+
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.6;
+    for (const e of ents) {
+      if (e.type === 'rectangle') {
+        ctx.strokeRect(tx(e.x), ty(e.y + e.height), e.width * scale, e.height * scale);
+      } else if (e.type === 'circle') {
+        ctx.beginPath();
+        ctx.arc(tx(e.cx), ty(e.cy), Math.max(2, e.radius * scale), 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (e.type === 'line' || e.type === 'slot') {
+        ctx.beginPath();
+        ctx.moveTo(tx(e.x1), ty(e.y1));
+        ctx.lineTo(tx(e.x2), ty(e.y2));
+        ctx.stroke();
+      } else if (e.type === 'point') {
+        ctx.fillStyle = '#f59e0b';
+        ctx.beginPath();
+        ctx.arc(tx(e.x), ty(e.y), 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  async function saveActiveSketch() {
+    if (isStandalonePreview()) {
+      drawSketchPreview();
+      pushActivity('sketch_manage', `Saved local preview sketch "${state.sketchFixture.name}"`);
+      return;
+    }
+    try {
+      const res = await bridge.invoke('sketch_manage', {
+        action: 'create',
+        part_id: state.partId || undefined,
+        name: state.sketchFixture.name,
+        plane: 'XY',
+        entities: state.sketchFixture.entities,
+        constraints: state.sketchFixture.constraints,
+      });
+      state.sketchId = res.sketch_id;
+      if (res.sketch?.entities) state.sketchFixture.entities = res.sketch.entities;
+      drawSketchPreview();
+      pushActivity('sketch_manage', `Saved sketch ${res.sketch_id} (rev #${res.revision})`);
+    } catch (err) {
+      pushActivity('sketch_manage', `Error: ${err.message}`);
+    }
+  }
+
+  async function solveActiveSketch() {
+    if (isStandalonePreview()) {
+      if (dom.sketchStatusPill) {
+        dom.sketchStatusPill.textContent = 'Preview Mode';
+        dom.sketchStatusPill.className = 'pill pill-accent';
+      }
+      drawSketchPreview();
+      return;
+    }
+    try {
+      const res = await bridge.invoke('constraint_solve', {
+        entities: state.sketchFixture.entities,
+        constraints: state.sketchFixture.constraints,
+      });
+      state.lastSolve = res;
+      if (Array.isArray(res.entities)) state.sketchFixture.entities = res.entities;
+      drawSketchPreview();
+      const st = String(res.constraint_status || 'unknown');
+      if (dom.sketchStatusPill) {
+        dom.sketchStatusPill.textContent = st.replace(/_/g, ' ');
+        dom.sketchStatusPill.className = st === 'fully_constrained'
+          ? 'pill pill-ok'
+          : (st.includes('conflict') ? 'pill pill-err' : 'pill pill-warn');
+      }
+      if (dom.sketchDofBadge) {
+        dom.sketchDofBadge.textContent = `DOF: ${res.remaining_dof ?? 0}`;
+      }
+      if (dom.sketchSummaryBox) {
+        replaceChildrenSafe(dom.sketchSummaryBox, [
+          el('div', { text: res.message || st }),
+          el('div', { text: `Max residual: ${res.max_residual_mm} mm · Iterations: ${res.iterations}` }),
+        ]);
+      }
+      if (dom.sketchDiagnosticsList) {
+        const items = (res.constraint_diagnostics || []).map((d) =>
+          el('li', {
+            className: d.satisfied ? 'check-item' : 'check-item check-item-err',
+            text: `${d.id} (${d.type}): err=${d.residual_mm} mm ${d.satisfied ? 'OK' : 'CONFLICT'}`,
+          })
+        );
+        replaceChildrenSafe(dom.sketchDiagnosticsList, items);
+      }
+      pushActivity('constraint_solve', `${st} (DOF=${res.remaining_dof}, max_err=${res.max_residual_mm} mm)`);
+    } catch (err) {
+      pushActivity('constraint_solve', `Error: ${err.message}`);
+    }
+  }
+
+  function renderAssemblyState(res) {
+    if (!res) return;
+    state.assemblyData = res;
+    if (res.assembly_id) state.assemblyId = res.assembly_id;
+    const interf = res.interference || {};
+    if (dom.asmInterferenceBadge) {
+      const hit = Boolean(interf.has_interference);
+      dom.asmInterferenceBadge.textContent = hit
+        ? `Collision (${interf.collision_count || 1})`
+        : `Clear (${interf.checked_pairs || 0} pairs)`;
+      dom.asmInterferenceBadge.className = hit ? 'pill pill-err' : 'pill pill-ok';
+    }
+    if (dom.asmComponentsList) {
+      const rows = (res.components || []).map((c) =>
+        el('div', { className: 'feature-item' }, [
+          el('div', { className: 'feature-item-main' }, [
+            el('span', { className: 'feature-item-title', text: `${c.name} (${c.instance_id})` }),
+            el('span', {
+              className: 'feature-item-meta',
+              text: `pos [${(c.exploded_position_mm || c.position_mm || [0, 0, 0]).join(', ')}] mm`,
+            }),
+          ]),
+          el('span', { className: 'pill pill-mono', text: c.fixed ? 'FIXED' : 'FREE' }),
+        ])
+      );
+      replaceChildrenSafe(dom.asmComponentsList, rows);
+    }
+  }
+
+  async function createAssembly() {
+    if (isStandalonePreview()) {
+      pushActivity('assembly_manage', 'Connect to Agent Rocko host to create persistent assemblies.');
+      return;
+    }
+    const pid = await ensureActiveBackendPart();
+    if (!pid) return;
+    try {
+      const res = await bridge.invoke('assembly_manage', {
+        action: 'create',
+        name: `${state.partName} Assembly`,
+        components: [{ instance_id: 'base_1', part_id: pid, name: state.partName, position_mm: [0, 0, 0], fixed: true }],
+      });
+      renderAssemblyState(res);
+      pushActivity('assembly_manage', `Created assembly ${res.assembly_id}`);
+    } catch (err) {
+      pushActivity('assembly_manage', `Error: ${err.message}`);
+    }
+  }
+
+  async function addActivePartToAssembly() {
+    if (isStandalonePreview() || !state.assemblyId) {
+      await createAssembly();
+      return;
+    }
+    const pid = await ensureActiveBackendPart();
+    if (!pid) return;
+    try {
+      const count = (state.assemblyData?.components?.length || 1) + 1;
+      const res = await bridge.invoke('assembly_manage', {
+        action: 'add_component',
+        assembly_id: state.assemblyId,
+        part_id: pid,
+        name: `${state.partName} #${count}`,
+        position_mm: [count * 15, 0, 0],
+      });
+      renderAssemblyState(res);
+      pushActivity('assembly_manage', `Added component #${count} to ${state.assemblyId}`);
+    } catch (err) {
+      pushActivity('assembly_manage', `Error: ${err.message}`);
+    }
+  }
+
+  async function checkAssemblyInterference() {
+    if (isStandalonePreview() || !state.assemblyId) return;
+    try {
+      const res = await bridge.invoke('assembly_manage', {
+        action: 'check_interference',
+        assembly_id: state.assemblyId,
+      });
+      renderAssemblyState(res);
+      pushActivity(
+        'assembly_manage',
+        res.interference?.has_interference ? 'Interference detected!' : 'No collisions detected.'
+      );
+    } catch (err) {
+      pushActivity('assembly_manage', `Error: ${err.message}`);
+    }
+  }
+
+  function drawOrthographicPreview() {
+    const canvas = dom.drawingCanvas;
+    if (!canvas || typeof canvas.getContext !== 'function') return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const w = canvas.width || 320;
+    const h = canvas.height || 170;
+    ctx.fillStyle = '#0d141d';
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = '#334863';
+    ctx.strokeRect(4, 4, w - 8, h - 8);
+    const meshObj = viewport.mesh && viewport.mesh.vertices?.length ? viewport.mesh : state.activeMesh;
+    const bb = meshObj?.metrics?.bounding_box || {
+      min: [0, 0, 0],
+      size: state.meshStatsOverride?.bbox_size || [80, 55, 30],
+    };
+    const [sx, sy, sz] = bb.size.map((v) => Math.max(1, Number(v) || 1));
+    const [minX, minY, minZ] = bb.min || [0, 0, 0];
+    const scale = Math.min((w * 0.34) / Math.max(sx, sy), (h * 0.32) / Math.max(sy, sz));
+    const proj = dom.drawingProjection ? dom.drawingProjection.value : 'third_angle';
+    const isFirst = proj === 'first_angle';
+
+    const frontOrigin = isFirst ? [w * 0.50, h * 0.44] : [24, h - 22];
+    const topOrigin = isFirst ? [w * 0.50, h - 22] : [24, 18 + sy * scale];
+    const rightOrigin = isFirst ? [24, h * 0.44] : [w * 0.54, h - 22];
+
+    const edges = meshObj?.creaseEdges || [];
+    const verts = meshObj?.vertices || [];
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 1.1;
+    if (edges.length > 0 && verts.length > 0) {
+      const step = Math.max(1, Math.floor(edges.length / 450));
+      const drawProjected = (origin, fn) => {
+        ctx.beginPath();
+        for (let i = 0; i < edges.length; i += step) {
+          const [ia, ib] = edges[i];
+          const va = verts[ia];
+          const vb = verts[ib];
+          if (!va || !vb) continue;
+          const [ax, ay] = fn(va);
+          const [bx, by] = fn(vb);
+          ctx.moveTo(origin[0] + ax * scale, origin[1] - ay * scale);
+          ctx.lineTo(origin[0] + bx * scale, origin[1] - by * scale);
+        }
+        ctx.stroke();
+      };
+      drawProjected(frontOrigin, (v) => [v[0] - minX, v[2] - minZ]);
+      drawProjected(topOrigin, (v) => [v[0] - minX, v[1] - minY]);
+      drawProjected(rightOrigin, (v) => [v[1] - minY, v[2] - minZ]);
+    } else {
+      ctx.strokeRect(frontOrigin[0], frontOrigin[1] - sz * scale, sx * scale, sz * scale);
+      ctx.strokeRect(topOrigin[0], topOrigin[1] - sy * scale, sx * scale, sy * scale);
+      ctx.strokeRect(rightOrigin[0], rightOrigin[1] - sz * scale, sy * scale, sz * scale);
+    }
+    ctx.fillStyle = '#9fb2c8';
+    ctx.font = '10px monospace';
+    ctx.fillText(`FRONT ${sx.toFixed(1)}x${sz.toFixed(1)}`, frontOrigin[0], frontOrigin[1] + 12);
+    ctx.fillText(`TOP ${sx.toFixed(1)}x${sy.toFixed(1)}`, topOrigin[0], topOrigin[1] + 12);
+    ctx.fillText(`RIGHT ${sy.toFixed(1)}x${sz.toFixed(1)}`, rightOrigin[0], rightOrigin[1] + 12);
+  }
+
+  async function exportEngineeringDrawing() {
+    drawOrthographicPreview();
+    if (isStandalonePreview()) {
+      if (dom.drawingReceiptBox) {
+        replaceChildrenSafe(dom.drawingReceiptBox, [
+          el('div', { text: 'Preview orthographic sheet ready. Connect to host to write SVG + R12 DXF files.' }),
+        ]);
+      }
+      return;
+    }
+    const pid = await ensureActiveBackendPart();
+    if (!pid) return;
+    try {
+      const res = await bridge.invoke('drawing_export', {
+        part_id: pid,
+        format: dom.drawingFormat ? dom.drawingFormat.value : 'both',
+        projection: dom.drawingProjection ? dom.drawingProjection.value : 'third_angle',
+      });
+      if (dom.drawingScaleBadge && res.drawing?.scale_label) {
+        dom.drawingScaleBadge.textContent = `Scale ${res.drawing.scale_label}`;
+      }
+      if (dom.drawingReceiptBox) {
+        const lines = [
+          `Exported (${String(res.format || 'both').toUpperCase()}): ${res.filename}`,
+          `Path: ${res.path}`,
+          `SHA-256: ${String(res.sha256 || '').slice(0, 20)} · Scale ${res.drawing?.scale_label || '1:1'}`,
+        ];
+        replaceChildrenSafe(dom.drawingReceiptBox, lines.map((l) => el('div', { text: l })));
+      }
+      pushActivity('drawing_export', `Exported ${res.filename} (${res.format})`);
+    } catch (err) {
+      pushActivity('drawing_export', `Error: ${err.message}`);
+    }
+  }
+
+  function drawGcodeLayerPreview(segments = null) {
+    const canvas = dom.gcodeLayerCanvas;
+    if (!canvas || typeof canvas.getContext !== 'function') return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const w = canvas.width || 320;
+    const h = canvas.height || 145;
+    ctx.fillStyle = '#0d141d';
+    ctx.fillRect(0, 0, w, h);
+    const segs = Array.isArray(segments) ? segments : (state.lastGcodeInspection?.preview_segments || []);
+    if (!segs.length) {
+      ctx.fillStyle = '#6e839b';
+      ctx.font = '11px monospace';
+      ctx.fillText('Slice a part to preview layer toolpaths', 14, h * 0.5);
+      return;
+    }
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const s of segs) {
+      minX = Math.min(minX, s.x0, s.x1); maxX = Math.max(maxX, s.x0, s.x1);
+      minY = Math.min(minY, s.y0, s.y1); maxY = Math.max(maxY, s.y0, s.y1);
+    }
+    const scale = Math.min((w - 24) / Math.max(1, maxX - minX), (h - 24) / Math.max(1, maxY - minY));
+    const tx = (x) => 12 + (x - minX) * scale;
+    const ty = (y) => h - 12 - (y - minY) * scale;
+    for (const s of segs) {
+      ctx.strokeStyle = s.kind === 'travel' ? 'rgba(245, 158, 11, 0.35)' : '#38bdf8';
+      ctx.lineWidth = s.kind === 'travel' ? 0.7 : 1.5;
+      ctx.beginPath();
+      ctx.moveTo(tx(s.x0), ty(s.y0));
+      ctx.lineTo(tx(s.x1), ty(s.y1));
+      ctx.stroke();
+    }
+  }
+
+  function renderGcodeInspection(insp) {
+    if (!insp) return;
+    state.lastGcodeInspection = insp;
+    const lc = Number(insp.layer_count || 0);
+    if (dom.gcodeLayersBadge) dom.gcodeLayersBadge.textContent = `${lc} layers`;
+    if (dom.gcodeLayerSlider) {
+      dom.gcodeLayerSlider.max = String(Math.max(0, lc - 1));
+    }
+    const curL = Number(insp.preview_layer ?? 0);
+    if (dom.gcodeLayerLabel) dom.gcodeLayerLabel.textContent = `Layer: ${curL + 1} / ${lc}`;
+    if (dom.gcodeStatsBox) {
+      const sz = insp.bounds_mm?.size || [0, 0, 0];
+      const rows = [
+        `Layers: ${lc} · Bounds: ${sz[0].toFixed(1)} x ${sz[1].toFixed(1)} x ${sz[2].toFixed(1)} mm`,
+        `Filament: ${insp.filament_mm} mm (${insp.filament_mass_g} g · $${insp.estimated_cost_usd})`,
+        `Time: ${insp.estimated_print_time_formatted} · Retractions: ${insp.move_counts?.retraction ?? 0}`,
+      ];
+      replaceChildrenSafe(dom.gcodeStatsBox, rows.map((r) => el('div', { text: r })));
+    }
+    drawGcodeLayerPreview(insp.preview_segments);
+  }
+
+  async function executeSlice() {
+    if (isStandalonePreview()) {
+      drawGcodeLayerPreview();
+      pushActivity('slice_execute', 'Connect to Agent Rocko host to generate and inspect G-code.');
+      return;
+    }
+    const pid = await ensureActiveBackendPart();
+    if (!pid) return;
+    try {
+      const res = await bridge.invoke(
+        'slice_execute',
+        {
+          part_id: pid,
+          profile: dom.sliceProfile ? dom.sliceProfile.value : 'standard_020',
+          slicer_backend: dom.sliceBackend ? dom.sliceBackend.value : 'stdlib',
+        },
+        { timeoutMs: 180000 }
+      );
+      state.lastSlicePath = res.path;
+      renderGcodeInspection(res.inspection);
+      pushActivity('slice_execute', `Sliced ${res.filename} (${res.inspection?.layer_count || 0} layers, ${res.slicer_backend})`);
+    } catch (err) {
+      pushActivity('slice_execute', `Error: ${err.message}`);
+    }
+  }
+
+  async function inspectGcodeLayer() {
+    if (!state.lastSlicePath || isStandalonePreview()) return;
+    const layerIdx = Number.parseInt(dom.gcodeLayerSlider?.value || '0', 10) || 0;
+    try {
+      const res = await bridge.invoke('gcode_inspect', {
+        gcode_path: state.lastSlicePath,
+        preview_layer: layerIdx,
+      });
+      renderGcodeInspection(res);
+    } catch (_err) {
+      // Ignore transient slider inspect error
+    }
   }
 
   // Initial synchronous render so viewport and panels are immediately interactive
@@ -2831,6 +3685,11 @@ export function createCadStudioApp(doc = document, win = window) {
     scheduleHostStateRefresh,
     maybeFlushDeferredStateSync,
     shouldDeferLiveSync,
+    isEditableControlFocused,
+    saveActiveSketch,
+    solveActiveSketch,
+    exportEngineeringDrawing,
+    executeSlice,
   };
 }
 
